@@ -189,6 +189,28 @@
       "limitations": "No guarantee of completeness, latency or proxy roll construction; personal-use/access terms apply.",
       "gold_applicability": "Exploratory futures data only; not broker spot CFD history or institutional order flow.",
       "hypothesis": "Data pipeline validation, not evidence for any trade hypothesis."
+    },
+    {
+      "id": "S10",
+      "title": "FRED 10-year real yield and broad trade-weighted U.S. dollar series",
+      "authors": [
+        "Federal Reserve Bank of St. Louis"
+      ],
+      "year": null,
+      "source": "FRED public macroeconomic time series; series metadata checked 2026-11-09",
+      "url": "https://fred.stlouisfed.org/series/DFII10",
+      "related_urls": [
+        "https://fred.stlouisfed.org/series/DTWEXBGS"
+      ],
+      "doi": null,
+      "classification": "official_data",
+      "access_reviewed": "Series metadata and the dashboard's publication-aware 20-observation summaries consulted; TradingView symbol coverage must be verified per account/feed.",
+      "market_dataset": "DFII10 10-year Treasury inflation-adjusted yield and DTWEXBGS broad trade-weighted U.S. dollar index.",
+      "methodology": "Compare the latest released observation with the value 20 observations earlier; ignore observations older than seven calendar days and apply predeclared absolute-change thresholds.",
+      "key_findings": "Real yields and broad-dollar changes are observable macro context that can move with gold-related conditions.",
+      "limitations": "Contextual relationships are not deterministic; FRED releases can be delayed, revisions and TradingView symbol availability may differ, and these rules are not a validated XAU/USD strategy.",
+      "gold_applicability": "A released macro context gate; not a price forecast, order-flow signal, or central-bank-intent inference.",
+      "hypothesis": "Fresh real-yield and broad-dollar moves in the same gold-supportive direction can filter, but not validate, intraday price-action setups."
     }
   ]
 }

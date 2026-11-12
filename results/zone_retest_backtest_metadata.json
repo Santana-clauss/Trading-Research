@@ -1,0 +1,20 @@
+{
+  "input_bars": 4502,
+  "data_quality": {
+    "input_rows": 5686,
+    "missing_ohlc_rows": 1184,
+    "duplicate_timestamp_rows": 0,
+    "usable_ohlc_rows": 4502,
+    "missing_ohlc_percent": 20.82
+  },
+  "first_bar_utc": "2026-09-02T04:00:00+00:00",
+  "last_bar_utc": "2026-11-11T09:15:00+00:00",
+  "holdout_start_utc": "2026-10-21T14:45:00+00:00",
+  "train_fraction": 0.7,
+  "holdout_fraction": 0.3,
+  "data_note": "Yahoo GC=F futures proxy; not broker XAU/USD; limited ~60-day 15-minute history.",
+  "fill_note": "Close signal, next-bar-open entry, 2 ticks adverse slippage each side; ambiguous stop/target bars resolve to stop.",
+  "commission_note": "0.002 percent of reference price per side; replace with actual broker contract/feed costs.",
+  "strategy_note": "Causal confirmed 2/2 pivots, 0.7 ATR displacement, last opposing candle zone, first retest rejection, fixed bracket, no HTF lookahead.",
+  "selection_note": "Predeclared filter presets and R targets are descriptive comparisons, not optimized recommendations."
+}

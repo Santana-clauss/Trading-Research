@@ -184,3 +184,118 @@ def detect_supply_demand_zones(data, *, left=3, right=3, search_bars=10,
         zone.pop("born_index")
         zone.pop("inside")
     return list(reversed(zones))
+
+
+def analyze_live_market_state(data, zones):
+    """Evaluate real-time price action against detected zones and quant momentum."""
+    if data.empty:
+        return {}
+    latest = data.iloc[-1]
+    close = float(latest.close)
+    high = float(latest.high)
+    low = float(latest.low)
+    atr = float(latest.atr14) if pd.notna(latest.atr14) else 1.0
+    ema20 = float(latest.ema20) if pd.notna(latest.ema20) else close
+    ema50 = float(latest.ema50) if pd.notna(latest.ema50) else close
+    rsi = float(latest.rsi14) if pd.notna(latest.rsi14) else 50.0
+    prior_high = float(latest.prior_range_high) if pd.notna(latest.prior_range_high) else high
+    prior_low = float(latest.prior_range_low) if pd.notna(latest.prior_range_low) else low
+
+    active_demand = [z for z in zones if z["active"] and z["direction"] == 1]
+    active_supply = [z for z in zones if z["active"] and z["direction"] == -1]
+
+    nearest_demand = min(active_demand, key=lambda z: z["distance"]) if active_demand else None
+    nearest_supply = min(active_supply, key=lambda z: z["distance"]) if active_supply else None
+
+    live_testing_demand = bool(nearest_demand and high >= nearest_demand["bottom"] and low <= nearest_demand["top"])
+    live_sweep_demand = bool(nearest_demand and low < nearest_demand["bottom"] and close >= nearest_demand["bottom"])
+    live_testing_supply = bool(nearest_supply and high >= nearest_supply["bottom"] and low <= nearest_supply["top"])
+    live_sweep_supply = bool(nearest_supply and high > nearest_supply["top"] and close <= nearest_supply["top"])
+
+    live_breakout_up = bool(close > prior_high and close > ema20 and ema20 > ema50)
+    live_breakout_down = bool(close < prior_low and close < ema20 and ema20 < ema50)
+
+    if live_sweep_demand:
+        state_title = "Demand Liquidity Sweep & Rejection"
+        state_type = "sweep_buy"
+        summary = (f"Price swept below Demand support ({nearest_demand['bottom']:.2f}) to {low:.2f} "
+                   f"and actively reclaimed the zone at {close:.2f}. Institutional absorption signature.")
+        confluence_score = 5
+    elif live_sweep_supply:
+        state_title = "Supply Liquidity Sweep & Rejection"
+        state_type = "sweep_sell"
+        summary = (f"Price swept above Supply resistance ({nearest_supply['top']:.2f}) to {high:.2f} "
+                   f"and actively rejected back inside at {close:.2f}. Institutional distribution signature.")
+        confluence_score = 5
+    elif live_testing_demand:
+        state_title = "Testing Active Demand Zone"
+        state_type = "test_buy"
+        summary = (f"Price is currently inside Demand Zone [{nearest_demand['bottom']:.2f} - {nearest_demand['top']:.2f}] "
+                   f"(Retested {nearest_demand['touches']}x). Watching for confirmed rejection candle.")
+        confluence_score = 4
+    elif live_testing_supply:
+        state_title = "Testing Active Supply Zone"
+        state_type = "test_sell"
+        summary = (f"Price is currently inside Supply Zone [{nearest_supply['bottom']:.2f} - {nearest_supply['top']:.2f}] "
+                   f"(Retested {nearest_supply['touches']}x). Watching for confirmed rejection candle.")
+        confluence_score = 4
+    elif live_breakout_up:
+        state_title = "Momentum Expansion Upward (Breakout)"
+        state_type = "breakout_buy"
+        summary = (f"Price pushed above the prior 20-bar high ({prior_high:.2f}) at {close:.2f}. "
+                   f"Moving with bullish trend alignment (Close > EMA20 > EMA50).")
+        confluence_score = 5
+    elif live_breakout_down:
+        state_title = "Momentum Expansion Downward (Breakdown)"
+        state_type = "breakout_sell"
+        summary = (f"Price broke below the prior 20-bar low ({prior_low:.2f}) at {close:.2f}. "
+                   f"Moving with bearish trend alignment (Close < EMA20 < EMA50).")
+        confluence_score = 5
+    else:
+        d_dist_str = f"{nearest_demand['distance_atr']:.1f} ATR below" if nearest_demand else "None active"
+        s_dist_str = f"{nearest_supply['distance_atr']:.1f} ATR above" if nearest_supply else "None active"
+        state_title = "Mid-Range Consolidation"
+        state_type = "neutral"
+        summary = (f"Price is floating between Demand ({d_dist_str}) and Supply ({s_dist_str}). "
+                   f"Awaiting retest of boundary levels or momentum expansion break.")
+        confluence_score = 2
+
+    if state_type in ("sweep_buy", "test_buy"):
+        fixed_entry = nearest_demand["top"] if nearest_demand else close
+        stop = (nearest_demand["bottom"] - 0.25 * atr) if nearest_demand else (close - 1.5 * atr)
+        risk = max(fixed_entry - stop, 0.50)
+        hypothesis = {"dir": "BUY (Demand Retest/Sweep)", "entry": fixed_entry, "stop": stop, "tp15": fixed_entry + risk * 1.5, "tp20": fixed_entry + risk * 2.0, "risk": risk}
+    elif state_type in ("sweep_sell", "test_sell"):
+        fixed_entry = nearest_supply["bottom"] if nearest_supply else close
+        stop = (nearest_supply["top"] + 0.25 * atr) if nearest_supply else (close + 1.5 * atr)
+        risk = max(stop - fixed_entry, 0.50)
+        hypothesis = {"dir": "SELL (Supply Retest/Sweep)", "entry": fixed_entry, "stop": stop, "tp15": fixed_entry - risk * 1.5, "tp20": fixed_entry - risk * 2.0, "risk": risk}
+    elif state_type == "breakout_buy":
+        stop = max(close - 1.2 * atr, prior_low)
+        risk = max(close - stop, 0.50)
+        hypothesis = {"dir": "BUY (Momentum Breakout)", "entry": close, "stop": stop, "tp15": close + risk * 1.5, "tp20": close + risk * 2.0, "risk": risk}
+    elif state_type == "breakout_sell":
+        stop = min(close + 1.2 * atr, prior_high)
+        risk = max(stop - close, 0.50)
+        hypothesis = {"dir": "SELL (Momentum Breakdown)", "entry": close, "stop": stop, "tp15": close - risk * 1.5, "tp20": close - risk * 2.0, "risk": risk}
+    else:
+        hypothesis = None
+
+    return {
+        "state_title": state_title,
+        "state_type": state_type,
+        "summary": summary,
+        "confluence_score": confluence_score,
+        "nearest_demand": nearest_demand,
+        "nearest_supply": nearest_supply,
+        "hypothesis": hypothesis,
+        "atr": atr,
+        "rsi": rsi,
+        "close": close,
+        "high": high,
+        "low": low,
+        "ema20": ema20,
+        "ema50": ema50,
+        "prior_high": prior_high,
+        "prior_low": prior_low,
+    }

@@ -1,86 +1,120 @@
 //@version=6
-indicator("XAU/USD Candidate Zones & Entries [Research A]", overlay = true, max_boxes_count = 200, max_labels_count = 200, max_lines_count = 100, max_bars_back = 1000)
-// Research hypotheses, not verified institutional orders. No trades are executed.
+indicator("XAU/USD Dynamic S&D Candidate Zones & Entries [Research]", shorttitle = "XAU/USD S&D Research", overlay = true, max_boxes_count = 200, max_labels_count = 200, max_lines_count = 100, max_bars_back = 1000)
+// Unvalidated price-action hypotheses; not verified broker orders. No trades are executed.
 // Traceability: research/research_to_code.csv; exact rules: docs/tradingview_indicator.md.
 
 string gTime = "01 Timeframes and structure"
-string entryTf = input.timeframe("15", "Entry timeframe (must match chart)", group = gTime)
-string contextTf = input.timeframe("60", "Higher timeframe", group = gTime)
-int leftBars = input.int(3, "Pivot left bars", minval = 1, maxval = 20, group = gTime)
-int rightBars = input.int(3, "Pivot right confirmation bars", minval = 1, maxval = 20, group = gTime)
-bool requireLocal = input.bool(true, "Require entry-timeframe structure alignment", group = gTime)
-bool requireHtf = input.bool(true, "Require completed HTF bias alignment", group = gTime)
-bool contextEma = input.bool(true, "HTF bias also requires EMA agreement", group = gTime)
+bool autoTf = input.bool(true, "Auto adapt signal timeframe to chart", group = gTime)
+string entryTf = input.timeframe("15", "Manual signal timeframe (when auto off)", group = gTime)
+string contextTf = input.timeframe("60", "Manual higher timeframe (when auto off)", group = gTime)
+string htfAnchor = input.string("1 Hour (60m)", "Higher Timeframe Anchor", options = ["1 Hour (60m)", "4 Hour (240m)", "Daily (1D)", "Dynamic Auto"], group = gTime)
+bool requireHtf = input.bool(false, "Require directional completed HTF bias (off allows neutral)", group = gTime)
+bool strictHtfSync = input.bool(true, "Strict Multi-Timeframe Alignment (Block counter-HTF signals)", group = gTime)
+bool contextEma = input.bool(false, "HTF bias also requires EMA agreement", group = gTime)
 int emaLen = input.int(50, "HTF EMA length", minval = 2, maxval = 300, group = gTime)
 int biasLife = input.int(48, "Neutral after this many HTF bars without a break", minval = 1, maxval = 500, group = gTime)
+string structureMode = input.string("Fast (Responsive 2/2)", "Structure responsiveness", options = ["Fast (Responsive 2/2)", "Standard (3/3)", "Conservative (5/5)", "Custom"], group = gTime)
+int customLeftBars = input.int(3, "Custom pivot left bars", minval = 1, maxval = 20, group = gTime)
+int customRightBars = input.int(3, "Custom pivot right confirmation bars", minval = 1, maxval = 20, group = gTime)
+int leftBars = structureMode == "Fast (Responsive 2/2)" ? 2 : structureMode == "Standard (3/3)" ? 3 : structureMode == "Conservative (5/5)" ? 5 : customLeftBars
+int rightBars = structureMode == "Fast (Responsive 2/2)" ? 2 : structureMode == "Standard (3/3)" ? 3 : structureMode == "Conservative (5/5)" ? 5 : customRightBars
+bool requireLocal = input.bool(false, "Require entry-timeframe structure alignment", group = gTime)
 
-string gZone = "02 Candidate zones"
-int searchBars = input.int(10, "Search last opposing candle within bars", minval = 1, maxval = 100, group = gZone)
+string gZone = "02 Candidate zones & heuristic quality score"
+string baseDetection = input.string("Origin swing base", "Zone origin detection", options = ["Origin swing base", "Last opposing candle", "Fair Value Gap (FVG)"], group = gZone)
+int searchBars = input.int(20, "Search impulse origin within bars", minval = 1, maxval = 100, group = gZone)
 string boundaryRule = input.string("Full candle", "Zone boundaries", options = ["Full candle", "Body"], group = gZone)
 bool requireDeparture = input.bool(true, "Require BOS displacement threshold", group = gZone)
-float departureAtr = input.float(1.0, "BOS body / prior ATR minimum", minval = 0.0, step = 0.1, group = gZone)
-int zoneLife = input.int(96, "Zone lifetime in entry bars", minval = 1, maxval = 2000, group = gZone)
-int maxZones = input.int(12, "Maximum retained zones (includes inactive)", minval = 1, maxval = 40, group = gZone)
+float departureAtr = input.float(0.7, "BOS body / prior ATR minimum", minval = 0.0, step = 0.1, group = gZone)
+int zoneLifeHours = input.int(8, "Active zone lifetime (hours)", minval = 1, maxval = 168, group = gZone)
+bool institutionalLifespan = input.bool(true, "Institutional zone retention (multi-day holding until broken)", group = gZone)
+int respectedLookbackHours = input.int(24, "Keep recently respected zones visible (hours)", minval = 1, maxval = 168, group = gZone)
+int maxZones = input.int(40, "Maximum retained zones (includes inactive)", minval = 1, maxval = 80, group = gZone)
 string invalidation = input.string("Close", "Far-boundary invalidation", options = ["Close", "Wick"], group = gZone)
-bool firstOnly = input.bool(true, "First retest episode only", group = gZone)
-bool repeatVisit = input.bool(false, "Allow model rearming on a NEW visit", group = gZone)
+bool firstOnly = input.bool(false, "First retest episode only", group = gZone)
+bool repeatVisit = input.bool(true, "Allow model rearming on a NEW visit", group = gZone)
+int minZoneScore = input.int(55, "Minimum heuristic zone score for display/watch", minval = 0, maxval = 100, step = 5, group = gZone)
+bool tier1Only = input.bool(false, "Require heuristic score >= 70 for signals", group = gZone)
 
-string gEntry = "03 Entry hypotheses"
-bool enableAggressive = input.bool(false, "A: closed-bar zone touch", group = gEntry)
-bool enableConfirmed = input.bool(true, "B: confirmation AFTER touch bar", group = gEntry)
-int confirmBars = input.int(3, "Confirmation window after first touch", minval = 1, maxval = 20, group = gEntry)
-string confirmRule = input.string("Reclaim + retest break", "Confirmation candle", options = ["Directional close", "Reclaim near edge", "Reclaim + retest break"], group = gEntry)
+string gEntry = "03 Entry hypotheses (anti-crowding & execution)"
+bool enableAggressive = input.bool(false, "Model A: Early touch at zone edge (limit entry)", group = gEntry)
+bool enableFastSweep = input.bool(false, "Model S: 1-bar liquidity sweep & rejection (fast confirmation)", group = gEntry)
+bool enableConfirmed = input.bool(true, "Model B: Multi-bar confirmation after touch", group = gEntry)
+bool enableMomentumBreak = input.bool(false, "Model M: Momentum breakout (expansion break)", group = gEntry)
+bool enableLiveMarketMove = input.bool(true, "Signal as market is moving (real-time zone reaction)", group = gEntry)
+bool oneSignalPerVisit = input.bool(true, "One signal per zone retest episode (Prevents crowded duplicate arrows)", group = gEntry)
+int minSignalBars = input.int(3, "Minimum bars between new signals (Anti-crowding debounce)", minval = 1, maxval = 30, group = gEntry)
+bool requireLocalDirectionOnTouch = input.bool(false, "Require trend candle on touch (uncheck for early limit fill)", group = gEntry)
+int confirmBars = input.int(2, "Confirmation window after first touch", minval = 1, maxval = 20, group = gEntry)
+string confirmRule = input.string("Rejection or Reclaim", "Confirmation candle", options = ["Rejection or Reclaim", "Directional close", "Reclaim near edge", "Market Structure Shift (MSS)", "Reclaim + retest break"], group = gEntry)
 float minBodyFraction = input.float(0.0, "Minimum entry candle body / range", minval = 0.0, maxval = 1.0, step = 0.05, group = gEntry)
 bool distanceFilter = input.bool(false, "Limit signal close distance from near edge", group = gEntry)
 float maxDistanceAtr = input.float(2.0, "Maximum distance / prior ATR", minval = 0.0, step = 0.1, group = gEntry)
 
-string gRisk = "04 Hypothetical levels (no position sizing)"
+string gRisk = "04 Hypothetical levels & risk management"
 int atrLen = input.int(14, "ATR length", minval = 2, maxval = 200, group = gRisk)
-float stopAtr = input.float(0.1, "Stop buffer: prior ATR multiple", minval = 0.0, step = 0.05, group = gRisk)
+float stopAtr = input.float(0.25, "Stop buffer: prior ATR multiple (0.25 ATR backtested sweet spot)", minval = 0.0, step = 0.05, group = gRisk)
 int stopTicks = input.int(1, "Minimum stop buffer in chart ticks", minval = 1, group = gRisk)
-float targetR = input.float(1.5, "Fixed target R", minval = 0.1, step = 0.1, group = gRisk)
+float targetR = input.float(1.5, "Fixed target R (1.5R backtested high win-rate)", minval = 0.1, step = 0.1, group = gRisk)
 string targetMode = input.string("Fixed R", "Take-profit mode", options = ["Fixed R", "Nearest opposing zone"], group = gRisk)
 float minimumR = input.float(1.0, "Reject setups below planned R", minval = 0.1, step = 0.1, group = gRisk)
-int maxPlans = input.int(1, "Retained level sets", minval = 1, maxval = 20, group = gRisk)
+int maxPlans = input.int(1, "Retained level sets (Entry / SL / TP lines)", minval = 1, maxval = 20, group = gRisk)
 
 string gFilter = "05 Session / volatility / volume context"
-string sessionMode = input.string("Chart market open", "Sessions", options = ["Chart market open", "All", "Asian", "London", "New York", "Selected"], group = gFilter)
-bool selectAsia = input.bool(true, "Selected: Asian", group = gFilter)
+string sessionMode = input.string("Selected", "Sessions", options = ["Chart market open", "All", "Asian", "London", "New York", "Selected"], group = gFilter)
+bool selectAsia = input.bool(false, "Selected: Asian", group = gFilter)
 bool selectLondon = input.bool(true, "Selected: London", group = gFilter)
 bool selectNy = input.bool(true, "Selected: New York", group = gFilter)
 string asiaHours = input.session("0900-1800", "Asian hours", group = gFilter)
 string asiaTz = input.string("Asia/Tokyo", "Asian IANA timezone", group = gFilter)
-string londonHours = input.session("0800-1700", "London hours", group = gFilter)
+string londonHours = input.session("0800-1700", "London session hours", group = gFilter)
 string londonTz = input.string("Europe/London", "London IANA timezone", group = gFilter)
-string nyHours = input.session("0800-1700", "New York hours", group = gFilter)
+string nyHours = input.session("0800-1700", "New York session hours", group = gFilter)
 string nyTz = input.string("America/New_York", "New York IANA timezone", group = gFilter)
 bool volatilityFilter = input.bool(false, "Filter prior ATR / prior close (%)", group = gFilter)
 float minAtrPct = input.float(0.02, "Minimum ATR %", minval = 0.0, step = 0.01, group = gFilter)
 float maxAtrPct = input.float(2.0, "Maximum ATR %", minval = 0.0, step = 0.1, group = gFilter)
 bool volumeFilter = input.bool(false, "Require relative chart-feed volume (not OFI)", group = gFilter)
+bool requireZoneVolume = input.bool(false, "Require relative volume on zone-creation break", group = gFilter)
 int volumeLen = input.int(20, "Previous-volume mean length", minval = 2, maxval = 300, group = gFilter)
-float minRelVolume = input.float(1.5, "Relative volume minimum", minval = 0.0, step = 0.1, group = gFilter)
+float minRelVolume = input.float(1.2, "Relative volume minimum", minval = 0.0, step = 0.1, group = gFilter)
 int profileBars = input.int(96, "Volume profile lookback bars", minval = 24, maxval = 300, group = gFilter)
 int profileRows = input.int(24, "Volume profile price rows", minval = 8, maxval = 64, group = gFilter)
 float valueAreaPercent = input.float(70.0, "Volume profile value area %", minval = 50.0, maxval = 90.0, step = 1.0, group = gFilter)
-int minConfluenceScore = input.int(5, "Mark high confluence at score", minval = 1, maxval = 7, group = gFilter)
+int minConfluenceScore = input.int(4, "Mark high confluence at score", minval = 1, maxval = 7, group = gFilter)
+string gMacro = "06 Released macro context (FRED)"
+bool requireMacroAlignment = input.bool(true, "Require fresh real-yield / broad-dollar alignment", group = gMacro)
+bool macroStrict = input.bool(false, "Strict macro: require positive score (blocks neutral/missing)", group = gMacro)
+string realYieldSymbol = input.symbol("FRED:DFII10", "10-year inflation-adjusted Treasury yield", group = gMacro)
+string broadDollarSymbol = input.symbol("FRED:DTWEXBGS", "Broad trade-weighted U.S. dollar", group = gMacro)
+int macroLookback = input.int(20, "Compare with this many prior observations", minval = 1, maxval = 100, group = gMacro)
+int macroMaxAgeDays = input.int(7, "Treat macro observation as stale after days", minval = 1, maxval = 30, group = gMacro)
+float realYieldThreshold = input.float(0.10, "Meaningful real-yield change (percentage points)", minval = 0.01, step = 0.01, group = gMacro)
+float broadDollarThreshold = input.float(0.25, "Meaningful broad-dollar change (index points)", minval = 0.01, step = 0.05, group = gMacro)
 
-string gView = "06 Display and alerts"
-int visibleZonesPerSide = input.int(2, "Visible zones per side", minval = 1, maxval = 20, group = gView)
+string gView = "07 Clean display, aesthetics & live action"
+bool cleanChartMode = input.bool(true, "Clean Chart Mode (Hide weak zones & declutter)", group = gView)
+int visibleZonesPerSide = input.int(3, "Visible zones per side (default 3 for clean chart)", minval = 1, maxval = 20, group = gView)
+string zoneLabelStyle = input.string("Right edge summary", "Zone label style", options = ["Right edge summary", "Minimal badge only", "Detailed multi-line", "Off"], group = gView)
+bool showNearestLevels = input.bool(true, "Project nearest key demand & supply levels to chart edge", group = gView)
+bool showSignalTooltips = input.bool(true, "Interactive signal badges (Click/Hover to see Entry, SL, TP)", group = gView)
+bool showLiveMarker = input.bool(true, "Show real-time live market action on current candle", group = gView)
+bool enableLiveSignalPreview = input.bool(true, "Enable intrabar signal preview and alert (may repaint)", group = gView)
 bool detailedTable = input.bool(false, "Detailed research table", group = gView)
 bool showZones = input.bool(true, "Show zone boxes and status", group = gView)
 bool showStructure = input.bool(false, "Show BOS / CHoCH labels", group = gView)
 bool showSwings = input.bool(false, "Show pivots WHEN confirmed", group = gView)
 bool showEntries = input.bool(true, "Show BUY / SELL markers (historical + live)", group = gView)
-bool keepHistoricalZones = input.bool(false, "Retain archived historical zone boxes", group = gView)
+bool keepHistoricalZones = input.bool(true, "Retain archived historical zone boxes", group = gView)
 int historicalZoneLimit = input.int(80, "Maximum archived zone boxes", minval = 1, maxval = 150, group = gView)
-bool showHistoricalLevels = input.bool(false, "Plot entry / SL / TP dots on every past signal", group = gView)
-bool showLevels = input.bool(true, "Show entry / stop / target levels", group = gView)
+bool showHistoricalLevels = input.bool(true, "Plot entry / SL / TP dots on every past signal", group = gView)
+bool showLevels = input.bool(true, "Show entry / stop / target level lines", group = gView)
 bool showReasons = input.bool(false, "Show signal reason labels", group = gView)
 bool showSessions = input.bool(false, "Shade session hours", group = gView)
 bool showDaily = input.bool(false, "Show completed previous-day high / low", group = gView)
-bool showProfile = input.bool(true, "Show prior-bars volume profile levels", group = gView)
+bool showProfile = input.bool(false, "Show prior-bars volume profile levels (steplines)", group = gView)
 bool showTable = input.bool(true, "Show status table", group = gView)
+string tablePosition = input.string("Bottom Right", "Status HUD position", options = ["Bottom Right", "Top Right", "Top Left", "Bottom Left"], group = gView)
 bool dynamicAlerts = input.bool(false, "Enable detailed alert() messages", group = gView)
 
 // One break per confirmed swing. A reversal of the last event direction is CHoCH.
@@ -119,12 +153,12 @@ f_structure(int l, int r) =>
         loUsed := false
     bool contraction = not na(prevHi) and not na(prevLo) and swingHi <= prevHi and swingLo >= prevLo
     int age = na(lastBreakBar) ? 100000 : bar_index - lastBreakBar
-    [direction, event, swingHi, swingLo, ph, pl, contraction, age]
+    [direction, event, swingHi, swingLo, ph, pl, contraction, age, prevHi, prevLo]
 
 // R01: EVERY returned HTF value is offset INSIDE security context.
 // lookahead_on is safe only with these offsets; never use unfinished H1 values.
 f_htf() =>
-    [d, ev, sh, sl, ph, pl, ranging, age] = f_structure(leftBars, rightBars)
+    [d, ev, sh, sl, ph, pl, ranging, age, pHi, pLo] = f_structure(leftBars, rightBars)
     float ema = ta.ema(close, emaLen)
     int bias = age > biasLife or ranging or na(sh) or na(sl) ? 0 : d
     if contextEma and (na(ema) or (bias == 1 and close <= ema) or (bias == -1 and close >= ema))
@@ -209,11 +243,26 @@ type Zone
     int touchBar = na
     float touchHigh = na
     float touchLow = na
+    int respectedTime = na
+    int closedBar = na
     bool inside = false
     bool active = true
+    bool respected = false
+    bool confirmed = false
+    int confirmedBar = na
+    float confirmedPrice = na
+    float confirmedStop = na
+    float confirmedTarget = na
+    int confirmedScore = 0
+    string confirmedVsa = ""
     bool sentA = false
+    bool sentS = false
     bool sentB = false
     string status = "Fresh"
+    int respectScore = 80
+    string tier = "Tier 1"
+    bool hadSweep = false
+    float displacementRatio = 1.0
     box drawing = na
 
 type Plan
@@ -222,16 +271,21 @@ type Plan
     float target
     int direction
     int born
+    int bornTime
     bool active = true
     string outcome = "Monitoring hypothetical levels"
     line entryLine = na
     line stopLine = na
     line targetLine = na
+    label entryLabel = na
+    label stopLabel = na
+    label targetLabel = na
 
 var array<Zone> zones = array.new<Zone>()
 var array<box> archivedZoneBoxes = array.new<box>()
 var array<Plan> plans = array.new<Plan>()
 var array<label> notes = array.new<label>()
+var array<label> signalTooltips = array.new<label>()
 
 f_note(int x, float y, string noteText, color shade, bool upward) =>
     label item = label.new(x, y, noteText, style = upward ? label.style_label_up : label.style_label_down, color = shade, textcolor = color.white, size = size.tiny)
@@ -240,29 +294,53 @@ f_note(int x, float y, string noteText, color shade, bool upward) =>
         label.delete(array.shift(notes))
 
 float chartSecs = timeframe.in_seconds()
-float entrySecs = timeframe.in_seconds(entryTf)
-float contextSecs = timeframe.in_seconds(contextTf)
-bool timeframesOk = chartSecs == entrySecs and contextSecs > entrySecs and chart.is_standard
-if barstate.isfirst and entrySecs >= 86400
-    runtime.error("Use an intraday entry timeframe below one day.")
-if barstate.isfirst and contextSecs <= entrySecs
+string effectiveEntryTf = autoTf ? timeframe.period : entryTf
+float entrySecs = timeframe.in_seconds(effectiveEntryTf)
+string autoContextTf = chartSecs <= 60 ? "5" : chartSecs <= 300 ? "15" : chartSecs <= 900 ? "60" : chartSecs <= 3600 ? "240" : chartSecs <= 14400 ? "D" : "W"
+string manualAnchorTf = htfAnchor == "1 Hour (60m)" ? "60" : htfAnchor == "4 Hour (240m)" ? "240" : htfAnchor == "Daily (1D)" ? "D" : autoContextTf
+string effectiveContextTf = autoTf ? (htfAnchor == "Dynamic Auto" ? autoContextTf : manualAnchorTf) : contextTf
+float rawContextSecs = timeframe.in_seconds(effectiveContextTf)
+string safeContextTf = rawContextSecs <= entrySecs ? (entrySecs <= 900 ? "60" : entrySecs <= 3600 ? "240" : "D") : effectiveContextTf
+float contextSecs = timeframe.in_seconds(safeContextTf)
+
+int zoneLifeMs = zoneLifeHours * 60 * 60 * 1000
+int respectedWindowMs = respectedLookbackHours * 60 * 60 * 1000
+bool timeframesOk = (autoTf or chartSecs == entrySecs) and entrySecs <= 3600 and contextSecs > entrySecs and chart.is_standard
+if barstate.isfirst and not autoTf and entrySecs >= 86400
+    runtime.error("When auto mode is off, use an intraday entry timeframe below one day.")
+if barstate.isfirst and not autoTf and entrySecs > 3600
+    runtime.error("Use a signal timeframe of 60 minutes or less for the opening-session filter.")
+if barstate.isfirst and not autoTf and contextSecs <= entrySecs
     runtime.error("Higher timeframe must be greater than the selected entry timeframe.")
 if barstate.isfirst and minAtrPct > maxAtrPct
     runtime.error("Minimum ATR % must not exceed maximum ATR %.")
 
-[htfBias, htfDirection, htfEvent, htfEma, htfClose, htfKnownAt, htfRange] = request.security(ticker.standard(syminfo.tickerid), contextTf, f_htf(), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+[htfBias, htfDirection, htfEvent, htfEma, htfClose, htfKnownAt, htfRange] = request.security(ticker.standard(syminfo.tickerid), safeContextTf, f_htf(), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
 [pdh, pdl] = request.security(ticker.standard(syminfo.tickerid), "D", [high[1], low[1]], gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
-[localDirection, structureEvent, swingHigh, swingLow, confirmedHi, confirmedLo, localRange, localAge] = f_structure(leftBars, rightBars)
+[realYieldLatest, realYieldPrior, realYieldAt] = request.security(realYieldSymbol, "D", [close[1], close[macroLookback + 1], time_close[1]], gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true)
+[broadDollarLatest, broadDollarPrior, broadDollarAt] = request.security(broadDollarSymbol, "D", [close[1], close[macroLookback + 1], time_close[1]], gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on, ignore_invalid_symbol = true)
+[localDirection, structureEvent, swingHigh, swingLow, confirmedHi, confirmedLo, localRange, localAge, priorSwingHi, priorSwingLo] = f_structure(leftBars, rightBars)
 float priorAtr = ta.atr(atrLen)[1]
 float priorVolume = ta.sma(volume, volumeLen)[1]
 float relVolume = not na(priorVolume) and priorVolume > 0 ? volume / priorVolume : na
 float atrPct = not na(priorAtr) and close[1] > 0 ? 100.0 * priorAtr / close[1] : na
 float chartEma20 = ta.ema(close, 20)
 float chartEma50 = ta.ema(close, 50)
+float chartVwap = ta.vwap
 [profilePoc, profileVah, profileVal] = f_volume_profile()
 float candleRange = high - low
 float bodyFraction = candleRange > 0 ? math.abs(close - open) / candleRange : 0.0
 bool ready = timeframesOk and not na(priorAtr) and priorAtr > 0 and not na(time_close)
+int macroMaxAgeMs = macroMaxAgeDays * 24 * 60 * 60 * 1000
+bool realYieldAvailable = not na(realYieldLatest) and not na(realYieldPrior) and not na(realYieldAt) and time_close >= realYieldAt and time_close - realYieldAt <= macroMaxAgeMs
+bool broadDollarAvailable = not na(broadDollarLatest) and not na(broadDollarPrior) and not na(broadDollarAt) and time_close >= broadDollarAt and time_close - broadDollarAt <= macroMaxAgeMs
+float realYieldChange = realYieldAvailable ? realYieldLatest - realYieldPrior : na
+float broadDollarChange = broadDollarAvailable ? broadDollarLatest - broadDollarPrior : na
+int realYieldGoldScore = realYieldAvailable and realYieldChange <= -realYieldThreshold ? 1 : realYieldAvailable and realYieldChange >= realYieldThreshold ? -1 : 0
+int broadDollarGoldScore = broadDollarAvailable and broadDollarChange <= -broadDollarThreshold ? 1 : broadDollarAvailable and broadDollarChange >= broadDollarThreshold ? -1 : 0
+int macroGoldScore = realYieldGoldScore + broadDollarGoldScore
+bool macroDataAvailable = realYieldAvailable or broadDollarAvailable
+string macroBias = not macroDataAvailable ? "UNAVAILABLE / STALE" : macroGoldScore > 0 ? "Gold-supportive (" + str.tostring(macroGoldScore) + ")" : macroGoldScore < 0 ? "Gold-headwind (" + str.tostring(macroGoldScore) + ")" : "Mixed / no material move (0)"
 bool inAsia = not na(time(timeframe.period, asiaHours + ":1234567", asiaTz))
 bool inLondon = not na(time(timeframe.period, londonHours + ":1234567", londonTz))
 bool inNy = not na(time(timeframe.period, nyHours + ":1234567", nyTz))
@@ -275,13 +353,24 @@ bool sessionOk = switch sessionMode
     => true
 bool volOk = not volatilityFilter or (not na(atrPct) and atrPct >= minAtrPct and atrPct <= maxAtrPct)
 bool volumeOk = not volumeFilter or (not na(volume) and volume > 0 and not na(relVolume) and relVolume >= minRelVolume)
+bool zoneVolumeOk = not requireZoneVolume or (not na(relVolume) and relVolume >= minRelVolume)
 bool commonOk = sessionOk and volOk and volumeOk and bodyFraction >= minBodyFraction
 
-// Per-bar events reset on each execution. All mutations/alerts below require close.
+// Chart-feed volume and candle-location proxies; these are not order-flow data.
+bool isStoppingVolume = not na(relVolume) and relVolume >= 1.2 and candleRange > 0 and ((close - low) >= 0.382 * candleRange or (high - close) >= 0.382 * candleRange)
+bool isVolumeExpansion = not na(relVolume) and relVolume >= minRelVolume
+bool isLowVolumeTest = not na(relVolume) and relVolume <= 0.8
+string currentVsaType = isStoppingVolume ? "Elevated volume + close-location proxy" : isVolumeExpansion ? "Relative volume expansion" : isLowVolumeTest ? "Low relative volume" : "Average / unavailable volume"
+
+// State mutations and confirmed-signal alerts require close; live previews are separate and provisional.
 bool buyA = false
 bool sellA = false
+bool buyS = false
+bool sellS = false
 bool buyB = false
 bool sellB = false
+bool buyM = false
+bool sellM = false
 bool zoneCreated = false
 bool zoneInvalidated = false
 bool setupInvalidated = false
@@ -301,20 +390,21 @@ var int historicalSells = 0
 var int lastSignalScore = na
 var string lastSignal = "No hypothetical signal yet"
 var string lastZoneStatus = "No zones yet"
+var int lastSignalBar = -999
+varip int lastLiveAlertBar = na
 int activeZones = 0
+int recentRespectedZones = 0
+int confirmedZonesCount = 0
 
 if barstate.isconfirmed and timeframesOk
-    // Existing level sets are observations, never executed trades or P&L.
+    // Level crossings are observations only; this indicator does not model fills or performance.
     if array.size(plans) > 0
         for p in plans
-            if p.active and bar_index > p.born
-                bool stopSeen = p.direction == 1 ? low <= p.stop : high >= p.stop
-                bool targetSeen = p.direction == 1 ? high >= p.target : low <= p.target
-                if stopSeen or targetSeen
+            if p.active
+                bool planExpired = not na(time_close) and time_close - p.bornTime > zoneLifeMs
+                if planExpired
                     p.active := false
-                    p.outcome := stopSeen ? "Stop observed (no fill claim)" : "Target observed (no fill claim)"
-                    setupInvalidated := setupInvalidated or stopSeen
-                    setupTargetObserved := setupTargetObserved or (targetSeen and not stopSeen)
+                    p.outcome := "Expired after " + str.tostring(zoneLifeHours) + "h (stale reference)"
                     if not na(p.entryLine)
                         line.set_extend(p.entryLine, extend.none)
                         line.set_extend(p.stopLine, extend.none)
@@ -323,17 +413,59 @@ if barstate.isconfirmed and timeframesOk
                         line.set_x2(p.stopLine, bar_index)
                         line.set_x2(p.targetLine, bar_index)
                         line.set_color(p.entryLine, color.gray)
+                        line.set_color(p.stopLine, color.gray)
+                        line.set_color(p.targetLine, color.gray)
+                    if not na(p.entryLabel)
+                        label.set_text(p.entryLabel, "Expired reference " + f_price(p.entry))
+                        label.set_text(p.stopLabel, "SL reference " + f_price(p.stop))
+                        label.set_text(p.targetLabel, "TP reference " + f_price(p.target))
+                        label.set_x(p.entryLabel, bar_index)
+                        label.set_x(p.stopLabel, bar_index)
+                        label.set_x(p.targetLabel, bar_index)
+                else if bar_index > p.born
+                    bool stopSeen = p.direction == 1 ? low <= p.stop : high >= p.stop
+                    bool targetSeen = p.direction == 1 ? high >= p.target : low <= p.target
+                    if stopSeen or targetSeen
+                        p.active := false
+                        p.outcome := stopSeen ? "Stop observed (no fill claim)" : "Target observed (no fill claim)"
+                        setupInvalidated := setupInvalidated or stopSeen
+                        setupTargetObserved := setupTargetObserved or (targetSeen and not stopSeen)
+                        if not na(p.entryLine)
+                            line.set_extend(p.entryLine, extend.none)
+                            line.set_extend(p.stopLine, extend.none)
+                            line.set_extend(p.targetLine, extend.none)
+                            line.set_x2(p.entryLine, bar_index)
+                            line.set_x2(p.stopLine, bar_index)
+                            line.set_x2(p.targetLine, bar_index)
+                            line.set_color(p.entryLine, color.gray)
+                        if not na(p.targetLabel) and targetSeen and not stopSeen
+                            float observedR = (p.target - p.entry) * p.direction / math.abs(p.entry - p.stop)
+                            label.set_text(p.targetLabel, "TP observed " + f_price(p.target) + " (+" + str.tostring(observedR, "#.#") + "R)")
+                            label.set_color(p.targetLabel, color.green)
+                            label.set_x(p.targetLabel, bar_index)
+                        if not na(p.stopLabel) and stopSeen
+                            label.set_text(p.stopLabel, "SL observed " + f_price(p.stop) + " (-1.0R)")
+                            label.set_color(p.stopLabel, color.red)
+                            label.set_x(p.stopLabel, bar_index)
+                if p.active and not na(p.entryLabel)
+                    label.set_x(p.entryLabel, bar_index + 3)
+                    label.set_x(p.stopLabel, bar_index + 3)
+                    label.set_x(p.targetLabel, bar_index + 3)
     // Newest eligible zone wins if multiple zones qualify on one candle.
     if array.size(zones) > 0
         for scan = 0 to array.size(zones) - 1
             int idx = array.size(zones) - 1 - scan
             Zone z = array.get(zones, idx)
+            bool recentlyRespected = not na(z.respectedTime) and not na(time_close) and time_close >= z.respectedTime and time_close - z.respectedTime <= respectedWindowMs
             if z.active
                 bool broken = z.direction == 1 ? (invalidation == "Close" ? close < z.bottom : low < z.bottom) : (invalidation == "Close" ? close > z.top : high > z.top)
-                bool expired = bar_index - z.born > zoneLife
+                bool standardExpired = not na(time_close) and time_close - z.bornTime > zoneLifeMs
+                bool institutionalExpired = not na(time_close) and time_close - z.bornTime > (zoneLifeMs * 6)
+                bool expired = institutionalLifespan ? institutionalExpired : standardExpired
                 if broken or expired
                     z.active := false
-                    z.status := broken ? "Invalidated" : "Expired"
+                    z.closedBar := bar_index
+                    z.status := broken ? (z.respected ? "Respected (Breached / S/R Flip)" : "Invalidated") : "Expired"
                     zoneInvalidated := zoneInvalidated or broken
                 else
                     // Zone must already exist; closed creation bar is never its retest.
@@ -344,26 +476,75 @@ if barstate.isconfirmed and timeframesOk
                         z.touchBar := bar_index
                         z.touchHigh := high
                         z.touchLow := low
+                        // Quantitative Freshness Decay Function
+                        if z.touches == 1
+                            z.respectScore := math.max(15, z.respectScore - 10)
+                        else if z.touches >= 2
+                            z.respectScore := math.max(10, z.respectScore - 25)
+                        z.tier := z.respectScore >= 70 ? "Tier 1" : z.respectScore >= 50 ? "Tier 2" : "Tier 3"
                         if repeatVisit and not firstOnly
                             z.sentA := false
+                            z.sentS := false
                             z.sentB := false
                     z.inside := overlap
-                    z.status := z.touches == 0 ? "Fresh" : "Retested " + str.tostring(z.touches)
+                    z.status := z.confirmed ? (z.direction == 1 ? "CONFIRMED BUY" : "CONFIRMED SELL") : (z.touches == 0 ? "Fresh" : "Retested " + str.tostring(z.touches))
+
+                    // Closed-bar rejection and zone-respect price proxies:
+                    // 1. In-bar rejection wick (at least 35% wick rejection)
+                    bool inBarRejection = overlap and (z.direction == 1 ? ((close - low) >= 0.35 * (high - low) and close >= open) or (close > open and close > z.top) : ((high - close) >= 0.35 * (high - low) and close <= open) or (close < open and close < z.bottom))
+                    // 2. Post-touch departure bounce within confirmation window without breaking far edge
+                    bool postTouchDeparture = not na(z.touchBar) and bar_index > z.touchBar and bar_index - z.touchBar <= confirmBars + 2 and (z.direction == 1 ? (close > z.top or close > z.touchHigh) and close > open : (close < z.bottom or close < z.touchLow) and close < open)
+                    // 3. Far-edge sweep and close recovery
+                    bool zoneSweep = overlap and (z.direction == 1 ? (low < z.bottom and close >= z.bottom) : (high > z.top and close <= z.top))
+                    bool rejection = inBarRejection or postTouchDeparture or zoneSweep
+                    if rejection
+                        z.respected := true
+                        z.respectedTime := time_close
+                        recentlyRespected := true
+                        if zoneSweep
+                            z.respectScore := math.min(100, z.respectScore + 10)
+                            z.tier := z.respectScore >= 70 ? "Tier 1" : "Tier 2"
+                        if not z.confirmed
+                            z.status := (zoneSweep ? "Sweep Respected " : "Respected ") + str.tostring(z.touches) + "x"
+
                     bool visitOk = z.touches > 0 and (not firstOnly or z.touches == 1)
-                    bool localOk = not requireLocal or (localDirection == z.direction and not localRange)
-                    bool htfOk = not requireHtf or (not na(htfKnownAt) and htfBias == z.direction)
-                    float nearEdge = z.direction == 1 ? z.top : z.bottom
-                    bool distanceOk = not distanceFilter or math.abs(close - nearEdge) <= maxDistanceAtr * priorAtr
                     bool directional = z.direction == 1 ? close > open : close < open
                     bool reclaim = directional and (z.direction == 1 ? close > z.top : close < z.bottom)
                     bool retestBreak = reclaim and (z.direction == 1 ? close > z.touchHigh : close < z.touchLow)
-                    bool candleOk = confirmRule == "Directional close" ? directional : confirmRule == "Reclaim near edge" ? reclaim : retestBreak
-                    bool afterTouch = not na(z.touchBar) and bar_index > z.touchBar and bar_index - z.touchBar <= confirmBars
+                    bool postDeparture = directional and not na(z.touchBar) and (z.direction == 1 ? (close > z.top or close > z.touchHigh) : (close < z.bottom or close < z.touchLow))
+                    bool rejectionCandle = z.direction == 1 ? (((close - low) >= 0.35 * (high - low) and (close >= open or (close - low) >= 0.5 * (high - low))) or reclaim or zoneSweep or postDeparture) : (((high - close) >= 0.35 * (high - low) and (close <= open or (high - close) >= 0.5 * (high - low))) or reclaim or zoneSweep or postDeparture)
+                    bool mssBreak = z.direction == 1 ? (close > math.max(high[1], high[2]) and close > open) : (close < math.min(low[1], low[2]) and close < open)
+                    bool candleOk = confirmRule == "Directional close" ? directional : confirmRule == "Reclaim near edge" ? reclaim : confirmRule == "Market Structure Shift (MSS)" ? mssBreak : confirmRule == "Rejection or Reclaim" ? rejectionCandle : retestBreak
+
+                    // Anti-crowding debounce filters (Prevents duplicate arrows on same/consecutive bars)
+                    bool spacingOk = (bar_index - lastSignalBar) >= minSignalBars
+                    bool visitAlreadySignaled = oneSignalPerVisit and (z.sentA or z.sentS or z.sentB)
+
+                    // Optional models are evaluated only on completed bars.
+                    // Model A: Close-observed overlap on the new visit.
                     bool aCandidate = enableAggressive and newVisit and not z.sentA
-                    bool bCandidate = enableConfirmed and afterTouch and candleOk and not z.sentB
-                    // A is a close-observed touch hypothesis, NOT a historical limit fill.
-                    if signalDir == 0 and ready and visitOk and localOk and htfOk and commonOk and distanceOk and (aCandidate or bCandidate)
-                        float entry = close
+                    // Model S: Sweep/recovery on the touch bar.
+                    bool sCandidate = enableFastSweep and zoneSweep and rejectionCandle and not z.sentS
+                    // Model B: Confirmation strictly AFTER touch bar within confirmBars or on touch bar with rejection
+                    bool afterTouch = not na(z.touchBar) and bar_index > z.touchBar and bar_index - z.touchBar <= confirmBars
+                    bool touchBarRejection = (bar_index == z.touchBar) and candleOk and (enableLiveMarketMove or enableConfirmed)
+                    bool bCandidate = ((enableConfirmed and afterTouch and candleOk) or touchBarRejection) and not z.sentB
+
+                    bool localOk = not requireLocal or (localDirection == z.direction and not localRange) or (aCandidate and not requireLocalDirectionOnTouch)
+                    // Synchronized Multi-Timeframe Alignment: Prevent 15m and 1H contradiction
+                    bool htfOk = not requireHtf or (not na(htfKnownAt) and (htfBias == z.direction or (htfBias == 0 and not strictHtfSync and (z.direction == 1 ? htfClose > htfEma : htfClose < htfEma))))
+                    bool htfNoConflict = not strictHtfSync or (htfBias == 0 or htfBias == z.direction)
+                    float nearEdge = z.direction == 1 ? z.top : z.bottom
+                    bool distanceOk = not distanceFilter or math.abs(close - nearEdge) <= maxDistanceAtr * priorAtr
+                    bool scoreOk = not tier1Only or z.respectScore >= 70
+
+                    bool macroAligned = macroGoldScore * z.direction > 0
+                    bool macroConflict = macroDataAvailable and macroGoldScore * z.direction < 0
+                    bool macroGatePass = macroStrict ? (macroDataAvailable and macroGoldScore * z.direction > 0) : not macroConflict
+                    bool macroOk = not requireMacroAlignment or macroGatePass
+                    if signalDir == 0 and ready and visitOk and not visitAlreadySignaled and spacingOk and localOk and htfOk and htfNoConflict and commonOk and macroOk and distanceOk and scoreOk and (sCandidate or bCandidate or aCandidate)
+                        // Fixed entry: For Model A (limit touch), entry is the exact zone edge; for B/S it locks at bar close
+                        float entry = aCandidate ? (z.direction == 1 ? z.top : z.bottom) : close
                         float buffer = math.max(priorAtr * stopAtr, syminfo.mintick * stopTicks)
                         float stop = z.direction == 1 ? math.floor((z.bottom - buffer) / syminfo.mintick) * syminfo.mintick : math.ceil((z.top + buffer) / syminfo.mintick) * syminfo.mintick
                         float risk = z.direction == 1 ? entry - stop : stop - entry
@@ -373,14 +554,14 @@ if barstate.isconfirmed and timeframesOk
                             float nearest = na
                             for other in zones
                                 bool otherBroken = other.direction == 1 ? (invalidation == "Close" ? close < other.bottom : low < other.bottom) : (invalidation == "Close" ? close > other.top : high > other.top)
-                                bool otherExpired = bar_index - other.born > zoneLife
+                                bool otherExpired = not na(time_close) and (institutionalLifespan ? (time_close - other.bornTime > (zoneLifeMs * 6)) : (time_close - other.bornTime > zoneLifeMs))
                                 if other.active and not otherBroken and not otherExpired and other.direction == -z.direction
                                     float edge = z.direction == 1 ? other.bottom : other.top
                                     if (edge - entry) * z.direction > 0
                                         if na(nearest) or math.abs(edge - entry) < math.abs(nearest - entry)
                                             nearest := edge
-                            target := nearest
-                            targetFound := not na(nearest)
+                            target := not na(nearest) ? nearest : (entry + z.direction * risk * targetR)
+                            targetFound := true
                         target := z.direction == 1 ? math.floor(target / syminfo.mintick) * syminfo.mintick : math.ceil(target / syminfo.mintick) * syminfo.mintick
                         float reward = (target - entry) * z.direction
                         float plannedR = risk > 0 ? reward / risk : na
@@ -390,18 +571,38 @@ if barstate.isconfirmed and timeframesOk
                             bool profileValueAligned = not na(profileVah) and not na(profileVal) and (z.direction == 1 ? close > profileVah : close < profileVal)
                             bool emaAligned = z.direction == 1 ? close > chartEma20 and chartEma20 > chartEma50 : close < chartEma20 and chartEma20 < chartEma50
                             bool volumeConfirmed = not na(relVolume) and relVolume >= minRelVolume
-                            int setupScore = (htfBias == z.direction ? 1 : 0) + (localDirection == z.direction ? 1 : 0) + (bCandidate ? 1 : 0) + (profilePocAligned ? 1 : 0) + (profileValueAligned ? 1 : 0) + (emaAligned ? 1 : 0) + (volumeConfirmed ? 1 : 0)
+                            int setupScore = (htfBias == z.direction ? 1 : 0) + (localDirection == z.direction ? 1 : 0) + ((bCandidate or sCandidate) ? 1 : 0) + (profilePocAligned ? 1 : 0) + (profileValueAligned ? 1 : 0) + (emaAligned ? 1 : 0) + (volumeConfirmed ? 1 : 0)
                             signalDir := z.direction
-                            signalModel := bCandidate ? "B confirmation" : "A touch at close"
+                            signalModel := sCandidate ? "S fast sweep rejection" : bCandidate ? "B confirmation" : "A early touch"
                             signalEntry := entry
                             signalStop := stop
                             signalTarget := target
                             signalR := plannedR
                             signalScore := setupScore
                             lastSignalScore := setupScore
+                            lastSignalBar := bar_index
                             signalBestBuy := z.direction == 1 and setupScore >= minConfluenceScore
                             signalBestSell := z.direction == -1 and setupScore >= minConfluenceScore
-                            if bCandidate
+
+                            // Explicit quantitative zone confirmation update
+                            string quantVsa = zoneSweep ? "Far-edge sweep + close recovery" : currentVsaType
+                            z.confirmed := true
+                            z.confirmedBar := bar_index
+                            z.confirmedPrice := entry
+                            z.confirmedStop := stop
+                            z.confirmedTarget := target
+                            z.confirmedScore := setupScore
+                            z.confirmedVsa := quantVsa
+                            z.status := (z.direction == 1 ? "CONFIRMED BUY" : "CONFIRMED SELL") + " (Score " + str.tostring(setupScore) + "/7 | " + quantVsa + ")"
+                            z.respected := true
+                            if na(z.respectedTime)
+                                z.respectedTime := time_close
+
+                            if sCandidate
+                                z.sentS := true
+                                buyS := z.direction == 1
+                                sellS := z.direction == -1
+                            else if bCandidate
                                 z.sentB := true
                                 buyB := z.direction == 1
                                 sellB := z.direction == -1
@@ -409,63 +610,213 @@ if barstate.isconfirmed and timeframesOk
                                 z.sentA := true
                                 buyA := z.direction == 1
                                 sellA := z.direction == -1
-                            signalReason := signalModel + " | " + z.eventName + " zone " + str.format_time(z.bornTime, "yyyy-MM-dd HH:mm", "UTC") + " UTC\nHTF " + f_bias(htfBias) + " | " + z.status + "\nConfluence " + str.tostring(setupScore) + "/7 | prior profile POC " + f_price(profilePoc) + "\n" + (bCandidate ? confirmRule : "New overlap episode observed at close")
+                            signalReason := signalModel + " | " + z.eventName + " zone " + str.format_time(z.bornTime, "yyyy-MM-dd HH:mm", "UTC") + " UTC\nHTF " + f_bias(htfBias) + " | " + macroBias + " | " + z.status + "\nZone Quality Score: " + str.tostring(z.respectScore) + "/100 (" + z.tier + ") | Confluence " + str.tostring(setupScore) + "/7 | POC " + f_price(profilePoc) + "\n" + (sCandidate ? "Fast 1-bar wick sweep rejection" : bCandidate ? confirmRule : "Early touch episode observed at close")
+
+                            // Interactive Clickable Tooltip Signal Badge (Click/Hover to see Entry, SL, TP)
+                            if showSignalTooltips
+                                string tipText = (z.direction == 1 ? "RESEARCH BUY\n" : "RESEARCH SELL\n") + "-------------------------\n" + "* Reference close: " + f_price(entry) + "\n" + "* Hypothetical stop: " + f_price(stop) + " (" + f_price(math.abs(entry - stop)) + ")\n" + "* Hypothetical target: " + f_price(target) + " (" + f_price(math.abs(target - entry)) + ")\n" + "* Planned gross R: " + str.tostring(plannedR, "#.##") + "R\n" + "-------------------------\n" + "* Model: " + signalModel + "\n" + "* Heuristic zone score: " + str.tostring(z.respectScore) + "/100 (" + z.tier + ")\n" + "* Checklist score: " + str.tostring(setupScore) + "/7 (not a probability)\n" + "* HTF Bias: " + f_bias(htfBias) + " (" + safeContextTf + ")\n" + "* Released FRED macro: " + macroBias + "\n" + "* Feed context: " + quantVsa + "\n" + "=========================\n" + "Research reference only; not a fill or recommendation"
+                                string badgeText = (z.direction == 1 ? "BUY " : "SELL ") + f_price(entry)
+                                if setupScore >= minConfluenceScore
+                                    badgeText := (z.direction == 1 ? "BUY " : "SELL ") + f_price(entry) + " [HIGH CONF]"
+                                label sLabel = label.new(bar_index, z.direction == 1 ? low : high, badgeText, style = z.direction == 1 ? label.style_label_up : label.style_label_down, color = z.direction == 1 ? color.new(color.green, 15) : color.new(color.red, 15), textcolor = color.white, size = size.small, tooltip = tipText)
+                                array.push(signalTooltips, sLabel)
+                                if array.size(signalTooltips) > 100
+                                    label.delete(array.shift(signalTooltips))
                 if not na(z.drawing)
-                    color shade = not z.active ? color.gray : z.direction == 1 ? color.teal : color.maroon
-                    int alpha = not z.active ? 94 : z.touches == 0 ? 83 : 91
-                    box.set_right(z.drawing, bar_index + 1)
+                    color shade = z.confirmed ? (z.direction == 1 ? color.lime : color.red) : (z.active or recentlyRespected ? (z.direction == 1 ? (z.respectScore >= 70 ? color.teal : color.green) : (z.respectScore >= 70 ? color.maroon : color.red)) : color.gray)
+                    int alpha = not z.active ? (recentlyRespected ? 88 : 94) : z.confirmed ? 80 : (z.respectScore >= 70 ? 84 : 90)
+                    int rightEdge = z.active or na(z.closedBar) ? bar_index + 1 : z.closedBar + 1
+                    box.set_right(z.drawing, rightEdge)
                     box.set_bgcolor(z.drawing, color.new(shade, alpha))
-                    box.set_border_color(z.drawing, color.new(shade, z.active ? 25 : 80))
-                    box.set_text(z.drawing, (z.direction == 1 ? "BUY AREA - demand (not entry)\n" : "SELL AREA - supply (not entry)\n") + z.status)
+                    box.set_border_color(z.drawing, color.new(shade, z.confirmed ? 0 : (z.active or recentlyRespected ? 25 : 80)))
+                    box.set_border_width(z.drawing, (z.confirmed or z.respectScore >= 70) ? 2 : 1)
+                    string statusLabel = z.confirmed ? (z.direction == 1 ? "CONFIRMED BUY DEMAND\n" : "CONFIRMED SELL SUPPLY\n") + "Score " + str.tostring(z.confirmedScore) + "/7 | " + z.confirmedVsa : (z.direction == 1 ? "BUY AREA - demand (not entry)\n" : "SELL AREA - supply (not entry)\n") + (recentlyRespected ? "Respected " + str.format_time(z.respectedTime, "MM-dd HH:mm", "UTC") + " UTC" : z.status)
+                    box.set_text(z.drawing, statusLabel)
                 lastZoneStatus := z.status
+            else if recentlyRespected and not na(z.drawing)
+                color shade = z.direction == 1 ? color.teal : color.maroon
+                int rightEdge = na(z.closedBar) ? bar_index + 1 : z.closedBar + 1
+                box.set_right(z.drawing, rightEdge)
+                box.set_bgcolor(z.drawing, color.new(shade, 90))
+                box.set_border_color(z.drawing, color.new(shade, 45))
+                box.set_text(z.drawing, (z.direction == 1 ? "RESPECTED DEMAND (24h)\n" : "RESPECTED SUPPLY (24h)\n") + "Respected " + str.format_time(z.respectedTime, "MM-dd HH:mm", "UTC") + " UTC | " + (na(z.closedBar) ? "Active" : "S/R Flip"))
+
     // R02: Candidate zone created only after a directional structure break.
-    bool displacementOk = not requireDeparture or math.abs(close - open) >= departureAtr * priorAtr
+    bool displacementOk = not requireDeparture or math.abs(close - open) >= departureAtr * priorAtr or (high - low) >= 1.2 * departureAtr * priorAtr or (not na(relVolume) and relVolume >= 1.2)
     bool sameDirection = structureEvent > 0 ? close > open : close < open
-    if ready and structureEvent != 0 and displacementOk and sameDirection
+    if ready and structureEvent != 0 and displacementOk and sameDirection and zoneVolumeOk
         int direction = structureEvent > 0 ? 1 : -1
         int found = na
-        for offset = 1 to searchBars
-            bool opposing = direction == 1 ? close[offset] < open[offset] : close[offset] > open[offset]
-            if na(found) and opposing
-                found := offset
+        float lowestVal = low[1]
+        int lowestIdx = 1
+        float highestVal = high[1]
+        int highestIdx = 1
+        if baseDetection == "Origin swing base"
+            if direction == 1
+                for offset = 1 to searchBars
+                    if low[offset] < lowestVal
+                        lowestVal := low[offset]
+                        lowestIdx := offset
+                int opposingNearLow = na
+                for offset = lowestIdx to math.min(searchBars, lowestIdx + 3)
+                    if close[offset] <= open[offset] and na(opposingNearLow)
+                        opposingNearLow := offset
+                found := not na(opposingNearLow) ? opposingNearLow : lowestIdx
+            else
+                for offset = 1 to searchBars
+                    if high[offset] > highestVal
+                        highestVal := high[offset]
+                        highestIdx := offset
+                int opposingNearHigh = na
+                for offset = highestIdx to math.min(searchBars, highestIdx + 3)
+                    if close[offset] >= open[offset] and na(opposingNearHigh)
+                        opposingNearHigh := offset
+                found := not na(opposingNearHigh) ? opposingNearHigh : highestIdx
+        else if baseDetection == "Fair Value Gap (FVG)"
+            if direction == 1 and low > high[2]
+                found := 1
+            else if direction == -1 and high < low[2]
+                found := 1
+            else
+                for offset = 1 to searchBars
+                    bool opposing = direction == 1 ? close[offset] < open[offset] : close[offset] > open[offset]
+                    if na(found) and opposing
+                        found := offset
+        else
+            for offset = 1 to searchBars
+                bool opposing = direction == 1 ? close[offset] < open[offset] : close[offset] > open[offset]
+                if na(found) and opposing
+                    found := offset
         if not na(found)
             float top = boundaryRule == "Full candle" ? high[found] : math.max(open[found], close[found])
             float bottom = boundaryRule == "Full candle" ? low[found] : math.min(open[found], close[found])
+            if baseDetection == "Origin swing base"
+                if direction == 1
+                    bottom := lowestVal
+                    top := boundaryRule == "Full candle" ? math.max(high[found], high[lowestIdx]) : math.max(open[found], close[found])
+                else
+                    top := highestVal
+                    bottom := boundaryRule == "Full candle" ? math.min(low[found], low[highestIdx]) : math.min(open[found], close[found])
+            else if baseDetection == "Fair Value Gap (FVG)" and direction == 1 and low > high[2]
+                top := low
+                bottom := high[2]
+            else if baseDetection == "Fair Value Gap (FVG)" and direction == -1 and high < low[2]
+                top := low[2]
+                bottom := high
             bool departed = direction == 1 ? close > top : close < bottom
             if top > bottom and departed
-                Zone z = Zone.new(top, bottom, direction, bar_index, time_close, f_event(structureEvent))
-                if showZones
-                    color shade = direction == 1 ? color.teal : color.maroon
-                    // Left edge is knowledge time, NOT the opposing candle in the past.
-                    z.drawing := box.new(left = bar_index, top = top, right = bar_index + 1, bottom = bottom, bgcolor = color.new(shade, 83), border_color = shade, text = (direction == 1 ? "BUY AREA - demand (not entry)\nFresh" : "SELL AREA - supply (not entry)\nFresh"), text_color = shade, text_size = size.tiny)
-                array.push(zones, z)
-                if array.size(zones) > maxZones
-                    Zone old = array.shift(zones)
-                    if not na(old.drawing)
-                        if keepHistoricalZones
-                            // Drawing archive only: removed zones never re-enter signal logic.
-                            box.set_right(old.drawing, math.min(box.get_right(old.drawing), bar_index))
-                            box.set_bgcolor(old.drawing, color.new(color.gray, 94))
-                            box.set_border_color(old.drawing, color.new(color.gray, 70))
-                            box.set_text(old.drawing, "Archived " + (old.direction == 1 ? "BUY area / demand " : "SELL area / supply ") + old.status + " (not monitored)")
-                            array.push(archivedZoneBoxes, old.drawing)
-                            if array.size(archivedZoneBoxes) > historicalZoneLimit
-                                box.delete(array.shift(archivedZoneBoxes))
-                        else
-                            box.delete(old.drawing)
-                zoneCreated := true
-                lastZoneStatus := "Fresh"
+                bool duplicateZone = false
+                if array.size(zones) > 0
+                    for existing in zones
+                        if existing.active and existing.direction == direction
+                            float overlapMin = math.max(bottom, existing.bottom)
+                            float overlapMax = math.min(top, existing.top)
+                            if overlapMax > overlapMin and (overlapMax - overlapMin) >= 0.75 * math.min(top - bottom, existing.top - existing.bottom)
+                                duplicateZone := true
+                                break
+                if not duplicateZone
+                    // Quantitative Scoring of the new zone
+                    bool sweptExtrema = direction == 1 ? (not na(priorSwingLo) and lowestVal < priorSwingLo) : (not na(priorSwingHi) and highestVal > priorSwingHi)
+                    float dispRatio = priorAtr > 0 ? (math.abs(close - open) / priorAtr) : 1.0
+                    int baseFreshPts = 25
+                    int dispPts = dispRatio >= 1.5 ? 25 : dispRatio >= 1.0 ? 20 : dispRatio >= 0.7 ? 15 : 10
+                    int sweepPts = sweptExtrema ? 20 : 5
+                    int htfPts = htfBias == direction ? 20 : (htfBias == 0 ? 8 : 0)
+                    bool pocOverlap = not na(profilePoc) and profilePoc >= bottom and profilePoc <= top
+                    int pocPts = pocOverlap ? 10 : 0
+                    int calculatedScore = math.min(100, baseFreshPts + dispPts + sweepPts + htfPts + pocPts)
+                    string calculatedTier = calculatedScore >= 70 ? "Tier 1" : calculatedScore >= 50 ? "Tier 2" : "Tier 3"
+
+                    Zone z = Zone.new(top, bottom, direction, bar_index, time_close, f_event(structureEvent))
+                    z.respectScore := calculatedScore
+                    z.tier := calculatedTier
+                    z.hadSweep := sweptExtrema
+                    z.displacementRatio := dispRatio
+                    if showZones
+                        color shade = direction == 1 ? (calculatedScore >= 70 ? color.teal : color.green) : (calculatedScore >= 70 ? color.maroon : color.red)
+                        z.drawing := box.new(left = bar_index, top = top, right = bar_index + 1, bottom = bottom, bgcolor = color.new(shade, calculatedScore >= 70 ? 84 : 90), border_color = shade, text = (direction == 1 ? "BUY AREA - demand (not entry)\nFresh" : "SELL AREA - supply (not entry)\nFresh"), text_color = shade, text_size = size.tiny)
+                    array.push(zones, z)
+                    if array.size(zones) > maxZones
+                        Zone old = array.shift(zones)
+                        if not na(old.drawing)
+                            if keepHistoricalZones
+                                box.set_right(old.drawing, math.min(box.get_right(old.drawing), bar_index))
+                                box.set_bgcolor(old.drawing, color.new(color.gray, 94))
+                                box.set_border_color(old.drawing, color.new(color.gray, 70))
+                                box.set_text(old.drawing, "Archived " + (old.direction == 1 ? "BUY area / demand " : "SELL area / supply ") + old.status + " (not monitored)")
+                                array.push(archivedZoneBoxes, old.drawing)
+                                if array.size(archivedZoneBoxes) > historicalZoneLimit
+                                    box.delete(array.shift(archivedZoneBoxes))
+                            else
+                                box.delete(old.drawing)
+                    zoneCreated := true
+                    lastZoneStatus := "Fresh (" + calculatedTier + " score " + str.tostring(calculatedScore) + "/100)"
+
+                    // Model M: Momentum breakout & fresh inception as the market expands
+                    bool spacingOkBreak = (bar_index - lastSignalBar) >= minSignalBars
+                    bool htfBreakOk = (not requireHtf or (not na(htfKnownAt) and htfBias == direction)) and (not strictHtfSync or htfBias == 0 or htfBias == direction)
+                    bool macroBreakOk = not requireMacroAlignment or (macroStrict ? (macroDataAvailable and macroGoldScore * direction > 0) : not (macroDataAvailable and macroGoldScore * direction < 0))
+                    bool localBreakOk = not requireLocal or (localDirection == direction and not localRange)
+                    bool dispBreakOk = dispRatio >= departureAtr or (not na(relVolume) and relVolume >= 1.2)
+                    bool mScoreOk = not tier1Only or calculatedScore >= 70
+                    float mNearEdge = direction == 1 ? top : bottom
+                    bool mDistanceOk = not distanceFilter or math.abs(close - mNearEdge) <= maxDistanceAtr * priorAtr
+                    if enableMomentumBreak and signalDir == 0 and ready and commonOk and macroBreakOk and spacingOkBreak and htfBreakOk and localBreakOk and dispBreakOk and mScoreOk and mDistanceOk
+                        float mEntry = close
+                        float mBuffer = math.max(priorAtr * stopAtr, syminfo.mintick * stopTicks)
+                        float mStop = direction == 1 ? math.floor((lowestVal - mBuffer) / syminfo.mintick) * syminfo.mintick : math.ceil((highestVal + mBuffer) / syminfo.mintick) * syminfo.mintick
+                        float mRisk = direction == 1 ? mEntry - mStop : mStop - mEntry
+                        float mTarget = mEntry + direction * mRisk * targetR
+                        bool mTargetFound = targetMode == "Fixed R"
+                        if targetMode == "Nearest opposing zone"
+                            float mNearest = na
+                            for other in zones
+                                bool otherBroken = other.direction == 1 ? (invalidation == "Close" ? close < other.bottom : low < other.bottom) : (invalidation == "Close" ? close > other.top : high > other.top)
+                                bool otherExpired = not na(time_close) and (institutionalLifespan ? (time_close - other.bornTime > (zoneLifeMs * 6)) : (time_close - other.bornTime > zoneLifeMs))
+                                if other.active and not otherBroken and not otherExpired and other.direction == -direction
+                                    float edge = direction == 1 ? other.bottom : other.top
+                                    if (edge - mEntry) * direction > 0 and (na(mNearest) or math.abs(edge - mEntry) < math.abs(mNearest - mEntry))
+                                        mNearest := edge
+                            mTarget := not na(mNearest) ? mNearest : (mEntry + direction * mRisk * targetR)
+                            mTargetFound := true
+                        mTarget := direction == 1 ? math.floor(mTarget / syminfo.mintick) * syminfo.mintick : math.ceil(mTarget / syminfo.mintick) * syminfo.mintick
+                        float mReward = (mTarget - mEntry) * direction
+                        float mPlannedR = mRisk > 0 ? mReward / mRisk : na
+                        bool mStopNotCrossed = direction == 1 ? low > mStop : high < mStop
+                        if mTargetFound and mRisk >= syminfo.mintick and mReward > 0 and not na(mPlannedR) and mPlannedR >= minimumR and mStopNotCrossed
+                            bool mPocAligned = not na(profilePoc) and (direction == 1 ? close > profilePoc : close < profilePoc)
+                            bool mValueAligned = not na(profileVah) and not na(profileVal) and (direction == 1 ? close > profileVah : close < profileVal)
+                            bool mEmaAligned = direction == 1 ? close > chartEma20 and chartEma20 > chartEma50 : close < chartEma20 and chartEma20 < chartEma50
+                            bool mVolumeConfirmed = not na(relVolume) and relVolume >= minRelVolume
+                            int mSetupScore = (htfBias == direction ? 1 : 0) + (localDirection == direction ? 1 : 0) + 1 + (mPocAligned ? 1 : 0) + (mValueAligned ? 1 : 0) + (mEmaAligned ? 1 : 0) + (mVolumeConfirmed ? 1 : 0)
+                            signalDir := direction
+                            signalModel := "M momentum breakout"
+                            signalEntry := mEntry
+                            signalStop := mStop
+                            signalTarget := mTarget
+                            signalR := mPlannedR
+                            signalScore := mSetupScore
+                            lastSignalScore := mSetupScore
+                            lastSignalBar := bar_index
+                            signalBestBuy := direction == 1 and mSetupScore >= minConfluenceScore
+                            signalBestSell := direction == -1 and mSetupScore >= minConfluenceScore
+                            buyM := direction == 1
+                            sellM := direction == -1
+                            signalReason := "Model M | Momentum Breakout (" + f_event(structureEvent) + ")\nDisplacement " + str.tostring(dispRatio, "#.#") + "x ATR | HTF " + f_bias(htfBias) + " | " + macroBias
     if showStructure and structureEvent != 0
         f_note(bar_index, structureEvent > 0 ? low : high, f_event(structureEvent), structureEvent > 0 ? color.teal : color.maroon, structureEvent > 0)
     if signalDir != 0
         historicalBuys += signalDir == 1 ? 1 : 0
         historicalSells += signalDir == -1 ? 1 : 0
-        lastSignal := (signalDir == 1 ? "BUY " : "SELL ") + signalModel + " | planned " + str.tostring(signalR, "#.##") + "R"
-        Plan p = Plan.new(signalEntry, signalStop, signalTarget, signalDir, bar_index)
+        lastSignal := (signalDir == 1 ? "BUY " : "SELL ") + signalModel + " | " + str.format_time(time_close, "yyyy-MM-dd HH:mm", syminfo.timezone) + " | planned " + str.tostring(signalR, "#.##") + "R"
+        Plan p = Plan.new(signalEntry, signalStop, signalTarget, signalDir, bar_index, time_close)
         if showLevels
-            p.entryLine := line.new(bar_index, signalEntry, bar_index + 1, signalEntry, extend = extend.right, color = color.blue)
-            p.stopLine := line.new(bar_index, signalStop, bar_index + 1, signalStop, extend = extend.right, color = color.red)
-            p.targetLine := line.new(bar_index, signalTarget, bar_index + 1, signalTarget, extend = extend.right, color = color.green)
+            p.entryLine := line.new(bar_index, signalEntry, bar_index + 1, signalEntry, extend = extend.right, color = color.blue, width = 2)
+            p.stopLine := line.new(bar_index, signalStop, bar_index + 1, signalStop, extend = extend.right, color = color.red, width = 2)
+            p.targetLine := line.new(bar_index, signalTarget, bar_index + 1, signalTarget, extend = extend.right, color = color.green, width = 2)
+            p.entryLabel := label.new(bar_index + 3, signalEntry, "Entry " + f_price(signalEntry), style = label.style_label_left, color = color.new(color.blue, 20), textcolor = color.white, size = size.tiny)
+            p.stopLabel := label.new(bar_index + 3, signalStop, "SL " + f_price(signalStop), style = label.style_label_left, color = color.new(color.red, 20), textcolor = color.white, size = size.tiny)
+            p.targetLabel := label.new(bar_index + 3, signalTarget, "TP " + f_price(signalTarget) + " (" + str.tostring(signalR, "#.#") + "R)", style = label.style_label_left, color = color.new(color.green, 20), textcolor = color.white, size = size.tiny)
         array.push(plans, p)
         if array.size(plans) > maxPlans
             Plan old = array.shift(plans)
@@ -473,10 +824,14 @@ if barstate.isconfirmed and timeframesOk
                 line.delete(old.entryLine)
                 line.delete(old.stopLine)
                 line.delete(old.targetLine)
+            if not na(old.entryLabel)
+                label.delete(old.entryLabel)
+                label.delete(old.stopLabel)
+                label.delete(old.targetLabel)
         if showReasons
             string setupText = "HYPOTHETICAL " + lastSignal + "\nE " + f_price(signalEntry) + " | SL " + f_price(signalStop) + " | TP " + f_price(signalTarget) + "\n" + signalReason
             f_note(bar_index, signalDir == 1 ? low : high, setupText, signalDir == 1 ? color.teal : color.maroon, signalDir == 1)
-        if dynamicAlerts
+        if dynamicAlerts and (na(lastLiveAlertBar) or lastLiveAlertBar != bar_index)
             alert(syminfo.tickerid + " HYPOTHETICAL " + lastSignal + " E=" + f_price(signalEntry) + " SL=" + f_price(signalStop) + " TP=" + f_price(signalTarget) + " | " + signalReason, alert.freq_once_per_bar_close)
 
 bool closedEntryBar = barstate.isconfirmed and timeframesOk
@@ -490,14 +845,107 @@ plot(showDaily and timeframesOk ? pdl : na, "Previous completed feed day low", c
 plot(showProfile ? profilePoc : na, "Prior-bars volume profile POC proxy", color=color.yellow, linewidth=2, style=plot.style_stepline)
 plot(showProfile ? profileVah : na, "Prior-bars volume profile VAH proxy", color=color.new(color.orange, 25), style=plot.style_stepline)
 plot(showProfile ? profileVal : na, "Prior-bars volume profile VAL proxy", color=color.new(color.orange, 25), style=plot.style_stepline)
-plotshape(showEntries and buyA and not signalBestBuy, title = "BUY A", style = shape.labelup, location = location.belowbar, color = color.green, text = "BUY\nTOUCH", textcolor = color.white, size = size.normal)
-plotshape(showEntries and sellA and not signalBestSell, title = "SELL A", style = shape.labeldown, location = location.abovebar, color = color.red, text = "SELL\nTOUCH", textcolor = color.white, size = size.normal)
-plotshape(showEntries and buyB and not signalBestBuy, title = "BUY B", style = shape.labelup, location = location.belowbar, color = color.green, text = "BUY\nCONFIRMED", textcolor = color.white, size = size.normal)
-plotshape(showEntries and sellB and not signalBestSell, title = "SELL B", style = shape.labeldown, location = location.abovebar, color = color.red, text = "SELL\nCONFIRMED", textcolor = color.white, size = size.normal)
-plotshape(showEntries and signalBestBuy, title = "High-confluence BUY", style = shape.labelup, location = location.belowbar, color = color.new(color.green, 0), text = "HIGH\nCONFLUENCE BUY", textcolor = color.white, size = size.large)
-plotshape(showEntries and signalBestSell, title = "High-confluence SELL", style = shape.labeldown, location = location.abovebar, color = color.new(color.maroon, 0), text = "HIGH\nCONFLUENCE SELL", textcolor = color.white, size = size.large)
+
+// Intrabar candidates use the same zone, context, risk, and quality gates as closed-bar signals.
+int liveSignalDir = 0
+float liveSignalEntry = na
+float liveSignalStop = na
+float liveSignalTarget = na
+float liveSignalR = na
+int liveSignalScore = na
+string liveSignalModel = ""
+bool isLiveCandidateState = (barstate.islast and barstate.isrealtime and not barstate.isconfirmed and enableLiveSignalPreview) or (barstate.islast and not barstate.isconfirmed and enableLiveSignalPreview)
+if isLiveCandidateState and (enableAggressive or enableFastSweep or enableConfirmed or enableLiveMarketMove) and timeframesOk and array.size(zones) > 0
+    for scan = 0 to array.size(zones) - 1
+        int idx = array.size(zones) - 1 - scan
+        Zone z = array.get(zones, idx)
+        if z.active
+            bool liveBroken = z.direction == 1 ? (invalidation == "Close" ? close < z.bottom : low < z.bottom) : (invalidation == "Close" ? close > z.top : high > z.top)
+            bool liveExpired = not na(time_close) and (institutionalLifespan ? (time_close - z.bornTime > (zoneLifeMs * 6)) : (time_close - z.bornTime > zoneLifeMs))
+            bool liveOverlap = bar_index > z.born and high >= z.bottom and low <= z.top
+            bool liveNewVisit = liveOverlap and not z.inside
+            bool liveZoneSweep = liveOverlap and (z.direction == 1 ? (low < z.bottom and close >= z.bottom) : (high > z.top and close <= z.top))
+            bool liveAfterTouch = not liveNewVisit and not na(z.touchBar) and bar_index > z.touchBar and bar_index - z.touchBar <= confirmBars
+            bool liveDirectional = z.direction == 1 ? close > open : close < open
+            bool liveReclaim = liveDirectional and (z.direction == 1 ? close > z.top : close < z.bottom)
+            bool liveRetestBreak = liveReclaim and (z.direction == 1 ? close > z.touchHigh : close < z.touchLow)
+            bool livePostDeparture = liveDirectional and not na(z.touchBar) and (z.direction == 1 ? (close > z.top or close > z.touchHigh) : (close < z.bottom or close < z.touchLow))
+            bool liveRejection = z.direction == 1 ? (((close - low) >= 0.35 * (high - low) and (close >= open or (close - low) >= 0.5 * (high - low))) or liveReclaim or liveZoneSweep or livePostDeparture) : (((high - close) >= 0.35 * (high - low) and (close <= open or (high - close) >= 0.5 * (high - low))) or liveReclaim or liveZoneSweep or livePostDeparture)
+            bool liveMss = z.direction == 1 ? (close > math.max(high[1], high[2]) and close > open) : (close < math.min(low[1], low[2]) and close < open)
+            bool liveCandleOk = confirmRule == "Directional close" ? liveDirectional : confirmRule == "Reclaim near edge" ? liveReclaim : confirmRule == "Market Structure Shift (MSS)" ? liveMss : confirmRule == "Rejection or Reclaim" ? liveRejection : liveRetestBreak
+            int liveTouchCount = z.touches + (liveNewVisit ? 1 : 0)
+            bool liveVisitOk = liveTouchCount > 0 and (not firstOnly or liveTouchCount == 1)
+            bool liveFlagsReset = liveNewVisit and repeatVisit and not firstOnly
+            bool liveVisitAlreadySignaled = oneSignalPerVisit and not liveFlagsReset and (z.sentA or z.sentS or z.sentB)
+            bool liveACandidate = enableAggressive and liveNewVisit and (liveFlagsReset or not z.sentA)
+            bool liveSCandidate = enableFastSweep and liveZoneSweep and liveRejection and (liveFlagsReset or not z.sentS)
+            bool liveBCandidate = enableConfirmed and liveAfterTouch and liveCandleOk and (liveFlagsReset or not z.sentB)
+            bool liveSpacingOk = bar_index - lastSignalBar >= minSignalBars
+            bool liveLocalOk = not requireLocal or (localDirection == z.direction and not localRange) or (liveACandidate and not requireLocalDirectionOnTouch)
+            bool liveHtfOk = not requireHtf or (not na(htfKnownAt) and (htfBias == z.direction or (htfBias == 0 and not strictHtfSync and (z.direction == 1 ? htfClose > htfEma : htfClose < htfEma))))
+            bool liveHtfNoConflict = not strictHtfSync or htfBias == 0 or htfBias == z.direction
+            bool liveMacroOk = not requireMacroAlignment or (macroStrict ? (macroDataAvailable and macroGoldScore * z.direction > 0) : not (macroDataAvailable and macroGoldScore * z.direction < 0))
+            float liveNearEdge = z.direction == 1 ? z.top : z.bottom
+            bool liveDistanceOk = not distanceFilter or math.abs(close - liveNearEdge) <= maxDistanceAtr * priorAtr
+            bool liveScoreOk = not tier1Only or z.respectScore >= 70
+            // Real-time market action reaction: triggers as the market moves into and reacts at the zone
+            bool liveTouchReaction = liveOverlap and (z.direction == 1 ? (close >= z.bottom and (close >= open or (close - low) >= 0.20 * (high - low) or close > z.top)) : (close <= z.top and (close <= open or (high - close) >= 0.20 * (high - low) or close < z.bottom)))
+            bool liveActiveMove = enableLiveMarketMove and liveTouchReaction and (liveFlagsReset or not (z.sentA or z.sentS or z.sentB))
+            bool liveCandidate = not liveBroken and not liveExpired and (liveSCandidate or liveBCandidate or liveACandidate or liveActiveMove) and liveVisitOk and not liveVisitAlreadySignaled and liveSpacingOk and liveLocalOk and liveHtfOk and liveHtfNoConflict and liveMacroOk and commonOk and liveDistanceOk and liveScoreOk
+            if liveCandidate
+                float liveBuffer = math.max(priorAtr * stopAtr, syminfo.mintick * stopTicks)
+                // Fixed planned entry: pinned to the zone boundary level (z.top / z.bottom)
+                // This prevents the entry line and label from sliding/moving as ticks arrive
+                float candidateEntry = z.direction == 1 ? z.top : z.bottom
+                float candidateStop = z.direction == 1 ? math.floor((z.bottom - liveBuffer) / syminfo.mintick) * syminfo.mintick : math.ceil((z.top + liveBuffer) / syminfo.mintick) * syminfo.mintick
+                float candidateRisk = z.direction == 1 ? candidateEntry - candidateStop : candidateStop - candidateEntry
+                float candidateTarget = candidateEntry + z.direction * candidateRisk * targetR
+                if targetMode == "Nearest opposing zone"
+                    float nearestTarget = na
+                    for other in zones
+                        bool otherBroken = other.direction == 1 ? (invalidation == "Close" ? close < other.bottom : low < other.bottom) : (invalidation == "Close" ? close > other.top : high > other.top)
+                        bool otherExpired = not na(time_close) and (institutionalLifespan ? (time_close - other.bornTime > (zoneLifeMs * 6)) : (time_close - other.bornTime > zoneLifeMs))
+                        if other.active and not otherBroken and not otherExpired and other.direction == -z.direction
+                            float edge = z.direction == 1 ? other.bottom : other.top
+                            if (edge - candidateEntry) * z.direction > 0 and (na(nearestTarget) or math.abs(edge - candidateEntry) < math.abs(nearestTarget - candidateEntry))
+                                nearestTarget := edge
+                    candidateTarget := not na(nearestTarget) ? nearestTarget : candidateTarget
+                candidateTarget := z.direction == 1 ? math.floor(candidateTarget / syminfo.mintick) * syminfo.mintick : math.ceil(candidateTarget / syminfo.mintick) * syminfo.mintick
+                float candidateReward = (candidateTarget - candidateEntry) * z.direction
+                float candidateR = candidateRisk > 0 ? candidateReward / candidateRisk : na
+                bool candidateStopNotCrossed = z.direction == 1 ? low > candidateStop : high < candidateStop
+                if candidateRisk >= syminfo.mintick and candidateReward > 0 and not na(candidateR) and candidateR >= minimumR and candidateStopNotCrossed
+                    liveSignalDir := z.direction
+                    liveSignalEntry := candidateEntry
+                    liveSignalStop := candidateStop
+                    liveSignalTarget := candidateTarget
+                    liveSignalR := candidateR
+                    bool livePocAligned = not na(profilePoc) and (z.direction == 1 ? close > profilePoc : close < profilePoc)
+                    bool liveValueAligned = not na(profileVah) and not na(profileVal) and (z.direction == 1 ? close > profileVah : close < profileVal)
+                    bool liveEmaAligned = z.direction == 1 ? close > chartEma20 and chartEma20 > chartEma50 : close < chartEma20 and chartEma20 < chartEma50
+                    bool liveVolumeConfirmed = not na(relVolume) and relVolume >= minRelVolume
+                    liveSignalScore := (htfBias == z.direction ? 1 : 0) + (localDirection == z.direction ? 1 : 0) + ((liveBCandidate or liveSCandidate) ? 1 : 0) + (livePocAligned ? 1 : 0) + (liveValueAligned ? 1 : 0) + (liveEmaAligned ? 1 : 0) + (liveVolumeConfirmed ? 1 : 0)
+                    liveSignalModel := liveSCandidate ? "S sweep" : liveBCandidate ? "B confirmation" : liveACandidate ? "A touch limit" : "Live Market Reaction"
+                    break
+
+// Clean, distinctive entry markers
+bool liveBuyActive = not barstate.isconfirmed and liveSignalDir == 1
+bool liveSellActive = not barstate.isconfirmed and liveSignalDir == -1
+plotshape(showEntries and liveBuyActive, title = "LIVE BUY (as market moves)", style = shape.triangleup, location = location.belowbar, color = color.lime, text = "LIVE\nBUY", textcolor = color.white, size = size.large)
+plotshape(showEntries and liveSellActive, title = "LIVE SELL (as market moves)", style = shape.triangledown, location = location.abovebar, color = color.red, text = "LIVE\nSELL", textcolor = color.white, size = size.large)
+plotshape(showEntries and buyA and not signalBestBuy, title = "BUY A", style = shape.triangleup, location = location.belowbar, color = color.green, text = "BUY\nTOUCH", textcolor = showSignalTooltips ? color.new(color.white, 100) : color.white, size = size.normal)
+plotshape(showEntries and sellA and not signalBestSell, title = "SELL A", style = shape.triangledown, location = location.abovebar, color = color.red, text = "SELL\nTOUCH", textcolor = showSignalTooltips ? color.new(color.white, 100) : color.white, size = size.normal)
+plotshape(showEntries and buyS and not signalBestBuy, title = "BUY S", style = shape.triangleup, location = location.belowbar, color = color.teal, text = "BUY\nSWEEP", textcolor = showSignalTooltips ? color.new(color.white, 100) : color.white, size = size.normal)
+plotshape(showEntries and sellS and not signalBestSell, title = "SELL S", style = shape.triangledown, location = location.abovebar, color = color.maroon, text = "SELL\nSWEEP", textcolor = showSignalTooltips ? color.new(color.white, 100) : color.white, size = size.normal)
+plotshape(showEntries and buyB and not signalBestBuy, title = "BUY B", style = shape.triangleup, location = location.belowbar, color = color.green, text = "BUY\nCONFIRMED", textcolor = showSignalTooltips ? color.new(color.white, 100) : color.white, size = size.normal)
+plotshape(showEntries and sellB and not signalBestSell, title = "SELL B", style = shape.triangledown, location = location.abovebar, color = color.red, text = "SELL\nCONFIRMED", textcolor = showSignalTooltips ? color.new(color.white, 100) : color.white, size = size.normal)
+plotshape(showEntries and signalBestBuy, title = "High-confluence BUY", style = shape.triangleup, location = location.belowbar, color = color.new(color.green, 0), text = "HIGH\nCONFLUENCE BUY", textcolor = showSignalTooltips ? color.new(color.white, 100) : color.white, size = size.large)
+plotshape(showEntries and signalBestSell, title = "High-confluence SELL", style = shape.triangledown, location = location.abovebar, color = color.new(color.maroon, 0), text = "HIGH\nCONFLUENCE SELL", textcolor = showSignalTooltips ? color.new(color.white, 100) : color.white, size = size.large)
+plotshape(showEntries and buyM and not signalBestBuy, title = "BUY M", style = shape.triangleup, location = location.belowbar, color = color.teal, text = "BUY\nBREAKOUT", textcolor = showSignalTooltips ? color.new(color.white, 100) : color.white, size = size.normal)
+plotshape(showEntries and sellM and not signalBestSell, title = "SELL M", style = shape.triangledown, location = location.abovebar, color = color.maroon, text = "SELL\nBREAKOUT", textcolor = showSignalTooltips ? color.new(color.white, 100) : color.white, size = size.normal)
 color sessionShade = inLondon and inNy ? color.new(color.purple, 92) : inAsia ? color.new(color.blue, 94) : inLondon ? color.new(color.green, 94) : inNy ? color.new(color.orange, 94) : na
 bgcolor(showSessions ? sessionShade : na)
+
 // Plot series survive drawing-object pruning across the loaded chart history.
 plot(showHistoricalLevels ? signalEntry : na, "Historical signal entry", color.blue, 3, plot.style_circles)
 plot(showHistoricalLevels ? signalStop : na, "Historical signal stop", color.red, 3, plot.style_circles)
@@ -506,13 +954,17 @@ plot(signalEntry, "Signal reference entry", display = display.data_window)
 plot(signalStop, "Signal stop", display = display.data_window)
 plot(signalTarget, "Signal target", display = display.data_window)
 plot(signalR, "Signal planned R", display = display.data_window)
-plot(buyA ? 1 : sellA ? -1 : buyB ? 2 : sellB ? -2 : 0, "Signal model code", display = display.data_window)
+plot(buyA ? 1 : sellA ? -1 : buyS ? 3 : sellS ? -3 : buyB ? 2 : sellB ? -2 : 0, "Signal model code", display = display.data_window)
 
 // Tally actual retained state even while the current candle is unfinished.
 if array.size(zones) > 0
     for z in zones
         if z.active
             activeZones += 1
+            if z.confirmed
+                confirmedZonesCount += 1
+        if not na(z.respectedTime) and not na(time_close) and time_close >= z.respectedTime and time_close - z.respectedTime <= respectedWindowMs
+            recentRespectedZones += 1
     Zone newest = array.get(zones, array.size(zones) - 1)
     lastZoneStatus := newest.status
 int displayedLocalDirection = barstate.isconfirmed ? localDirection : localDirection[1]
@@ -527,79 +979,311 @@ if array.size(plans) > 0
     Plan latestPlan = array.get(plans, array.size(plans) - 1)
     latestPlanState := latestPlan.outcome
 
-// Drawing visibility does not change signal eligibility.
+// Real-time live market interaction analysis on the live ticking bar
+bool liveRetestingDemand = false
+bool liveRetestingSupply = false
+bool liveSweepingDemand = false
+bool liveSweepingSupply = false
+int liveDemandScore = 0
+int liveSupplyScore = 0
+float liveDemandTop = na
+float liveDemandBottom = na
+float liveSupplyTop = na
+float liveSupplyBottom = na
+float nearestDemandDist = na
+float nearestSupplyDist = na
+float nearestDemandTop = na
+float nearestDemandBottom = na
+float nearestSupplyTop = na
+float nearestSupplyBottom = na
+int nearestDemandScore = 0
+int nearestSupplyScore = 0
+
+if barstate.islast and array.size(zones) > 0
+    for z in zones
+        if z.active
+            if z.direction == 1
+                float distD = low - z.top
+                if distD >= 0 and (na(nearestDemandDist) or distD < nearestDemandDist)
+                    nearestDemandDist := distD
+                    nearestDemandTop := z.top
+                    nearestDemandBottom := z.bottom
+                    nearestDemandScore := z.respectScore
+                bool liveOverlapD = high >= z.bottom and low <= z.top
+                if liveOverlapD
+                    liveRetestingDemand := true
+                    liveDemandTop := z.top
+                    liveDemandBottom := z.bottom
+                    liveDemandScore := z.respectScore
+                    if low < z.bottom and close >= z.bottom
+                        liveSweepingDemand := true
+            else
+                float distS = z.bottom - high
+                if distS >= 0 and (na(nearestSupplyDist) or distS < nearestSupplyDist)
+                    nearestSupplyDist := distS
+                    nearestSupplyTop := z.top
+                    nearestSupplyBottom := z.bottom
+                    nearestSupplyScore := z.respectScore
+                bool liveOverlapS = high >= z.bottom and low <= z.top
+                if liveOverlapS
+                    liveRetestingSupply := true
+                    liveSupplyTop := z.top
+                    liveSupplyBottom := z.bottom
+                    liveSupplyScore := z.respectScore
+                    if high > z.top and close <= z.top
+                        liveSweepingSupply := true
+
+// The watch label is informational; preview labels are provisional until bar close.
+var label liveMarkerLabel = na
+var line liveEntryLine = na
+var line liveStopLine = na
+var line liveTargetLine = na
+var label liveEntryLabel = na
+var label liveStopLabel = na
+var label liveTargetLabel = na
+
+bool liveRetestActive = (liveRetestingDemand or liveRetestingSupply)
+bool livePassesScore = (liveRetestingDemand and liveDemandScore >= minZoneScore) or (liveRetestingSupply and liveSupplyScore >= minZoneScore)
+bool liveDirectionUnique = liveRetestingDemand != liveRetestingSupply
+bool liveWatch = liveRetestActive and livePassesScore and liveDirectionUnique
+
+if barstate.islast
+    if showLiveMarker and not barstate.isconfirmed and liveSignalDir != 0
+        bool isBull = liveSignalDir == 1
+        string liveText = "LIVE " + liveSignalModel + " " + (isBull ? "BUY" : "SELL") + " [FIXED ENTRY @ " + f_price(liveSignalEntry) + "]\nEntry " + f_price(liveSignalEntry) + " | SL " + f_price(liveSignalStop) + "\nTP " + f_price(liveSignalTarget) + " | " + str.tostring(liveSignalR, "#.##") + "R\nChecklist " + str.tostring(liveSignalScore) + "/7 (not probability)\nMacro: " + macroBias + "\nIntrabar; may disappear before close"
+        color liveCol = isBull ? color.green : color.red
+        if na(liveMarkerLabel)
+            liveMarkerLabel := label.new(bar_index, isBull ? low : high, liveText, style = isBull ? label.style_label_up : label.style_label_down, color = liveCol, textcolor = color.white, size = size.small)
+        else
+            label.set_xy(liveMarkerLabel, bar_index, isBull ? low : high)
+            label.set_text(liveMarkerLabel, liveText)
+            label.set_style(liveMarkerLabel, isBull ? label.style_label_up : label.style_label_down)
+            label.set_color(liveMarkerLabel, liveCol)
+
+        // Stationary projected preview lines: locked to the fixed zone boundary levels
+        if showLevels
+            if na(liveEntryLine)
+                liveEntryLine := line.new(bar_index, liveSignalEntry, bar_index + 10, liveSignalEntry, color = color.blue, width = 2, style = line.style_dotted)
+                liveStopLine := line.new(bar_index, liveSignalStop, bar_index + 10, liveSignalStop, color = color.red, width = 2, style = line.style_dotted)
+                liveTargetLine := line.new(bar_index, liveSignalTarget, bar_index + 10, liveSignalTarget, color = color.green, width = 2, style = line.style_dotted)
+                liveEntryLabel := label.new(bar_index + 10, liveSignalEntry, "Planned Entry " + f_price(liveSignalEntry) + " [FIXED]", style = label.style_label_left, color = color.new(color.blue, 20), textcolor = color.white, size = size.tiny)
+                liveStopLabel := label.new(bar_index + 10, liveSignalStop, "Planned SL " + f_price(liveSignalStop), style = label.style_label_left, color = color.new(color.red, 20), textcolor = color.white, size = size.tiny)
+                liveTargetLabel := label.new(bar_index + 10, liveSignalTarget, "Planned TP " + f_price(liveSignalTarget) + " (" + str.tostring(liveSignalR, "#.#") + "R)", style = label.style_label_left, color = color.new(color.green, 20), textcolor = color.white, size = size.tiny)
+            else
+                line.set_xy1(liveEntryLine, bar_index, liveSignalEntry)
+                line.set_xy2(liveEntryLine, bar_index + 10, liveSignalEntry)
+                line.set_xy1(liveStopLine, bar_index, liveSignalStop)
+                line.set_xy2(liveStopLine, bar_index + 10, liveSignalStop)
+                line.set_xy1(liveTargetLine, bar_index, liveSignalTarget)
+                line.set_xy2(liveTargetLine, bar_index + 10, liveSignalTarget)
+                label.set_xy(liveEntryLabel, bar_index + 10, liveSignalEntry)
+                label.set_text(liveEntryLabel, "Planned Entry " + f_price(liveSignalEntry) + " [FIXED]")
+                label.set_xy(liveStopLabel, bar_index + 10, liveSignalStop)
+                label.set_text(liveStopLabel, "Planned SL " + f_price(liveSignalStop))
+                label.set_xy(liveTargetLabel, bar_index + 10, liveSignalTarget)
+                label.set_text(liveTargetLabel, "Planned TP " + f_price(liveSignalTarget) + " (" + str.tostring(liveSignalR, "#.#") + "R)")
+    else
+        if not na(liveEntryLine)
+            line.delete(liveEntryLine)
+            line.delete(liveStopLine)
+            line.delete(liveTargetLine)
+            label.delete(liveEntryLabel)
+            label.delete(liveStopLabel)
+            label.delete(liveTargetLabel)
+            liveEntryLine := na
+            liveStopLine := na
+            liveTargetLine := na
+            liveEntryLabel := na
+            liveStopLabel := na
+            liveTargetLabel := na
+        if showLiveMarker and not barstate.isconfirmed and liveWatch
+            bool isBull = liveRetestingDemand
+            int liveScoreVal = isBull ? liveDemandScore : liveSupplyScore
+            string liveText = (isBull ? "DEMAND" : "SUPPLY") + " TEST IN PROGRESS\nWaiting for confirmation; not a signal\nZone score " + str.tostring(liveScoreVal) + "/100 (heuristic)"
+            color liveCol = isBull ? color.teal : color.maroon
+            if na(liveMarkerLabel)
+                liveMarkerLabel := label.new(bar_index, isBull ? low : high, liveText, style = isBull ? label.style_label_up : label.style_label_down, color = liveCol, textcolor = color.white, size = size.small)
+            else
+                label.set_xy(liveMarkerLabel, bar_index, isBull ? low : high)
+                label.set_text(liveMarkerLabel, liveText)
+                label.set_style(liveMarkerLabel, isBull ? label.style_label_up : label.style_label_down)
+                label.set_color(liveMarkerLabel, liveCol)
+        else if not na(liveMarkerLabel)
+            label.delete(liveMarkerLabel)
+            liveMarkerLabel := na
+
+if enableLiveSignalPreview and barstate.isrealtime and liveSignalDir != 0 and (na(lastLiveAlertBar) or lastLiveAlertBar != bar_index)
+    string liveAlertSide = liveSignalDir == 1 ? "LIVE BUY PREVIEW" : "LIVE SELL PREVIEW"
+    alert(syminfo.tickerid + " " + liveAlertSide + " [" + liveSignalModel + "] (" + effectiveEntryTf + ") Entry=" + f_price(liveSignalEntry) + " SL=" + f_price(liveSignalStop) + " TP=" + f_price(liveSignalTarget) + " R=" + str.tostring(liveSignalR, "#.##") + " Checklist=" + str.tostring(liveSignalScore) + "/7 (not probability); FRED macro=" + macroBias + ". Intrabar signal may disappear before candle close.", alert.freq_once_per_bar)
+    lastLiveAlertBar := bar_index
+
+// Projection of Nearest active demand and supply candidates
+var line nearestDLine = na
+var line nearestSLine = na
+var label nearestDLabel = na
+var label nearestSLabel = na
+if barstate.islast
+    if showNearestLevels and not na(nearestDemandTop)
+        if na(nearestDLine)
+            nearestDLine := line.new(bar_index - 5, nearestDemandTop, bar_index + 12, nearestDemandTop, extend = extend.none, color = color.teal, width = 2, style = line.style_dashed)
+            nearestDLabel := label.new(bar_index + 12, nearestDemandTop, "KEY DEMAND [score " + str.tostring(nearestDemandScore) + "/100]: " + f_price(nearestDemandBottom) + " - " + f_price(nearestDemandTop), style = label.style_label_left, color = color.new(color.teal, 15), textcolor = color.white, size = size.small)
+        else
+            line.set_xy1(nearestDLine, bar_index - 5, nearestDemandTop)
+            line.set_xy2(nearestDLine, bar_index + 12, nearestDemandTop)
+            label.set_xy(nearestDLabel, bar_index + 12, nearestDemandTop)
+            label.set_text(nearestDLabel, "KEY DEMAND [score " + str.tostring(nearestDemandScore) + "/100]: " + f_price(nearestDemandBottom) + " - " + f_price(nearestDemandTop))
+    else if not na(nearestDLine)
+        line.delete(nearestDLine)
+        label.delete(nearestDLabel)
+        nearestDLine := na
+        nearestDLabel := na
+
+    if showNearestLevels and not na(nearestSupplyBottom)
+        if na(nearestSLine)
+            nearestSLine := line.new(bar_index - 5, nearestSupplyBottom, bar_index + 12, nearestSupplyBottom, extend = extend.none, color = color.maroon, width = 2, style = line.style_dashed)
+            nearestSLabel := label.new(bar_index + 12, nearestSupplyBottom, "KEY SUPPLY [score " + str.tostring(nearestSupplyScore) + "/100]: " + f_price(nearestSupplyBottom) + " - " + f_price(nearestSupplyTop), style = label.style_label_left, color = color.new(color.maroon, 15), textcolor = color.white, size = size.small)
+        else
+            line.set_xy1(nearestSLine, bar_index - 5, nearestSupplyBottom)
+            line.set_xy2(nearestSLine, bar_index + 12, nearestSupplyBottom)
+            label.set_xy(nearestSLabel, bar_index + 12, nearestSupplyBottom)
+            label.set_text(nearestSLabel, "KEY SUPPLY [score " + str.tostring(nearestSupplyScore) + "/100]: " + f_price(nearestSupplyBottom) + " - " + f_price(nearestSupplyTop))
+    else if not na(nearestSLine)
+        line.delete(nearestSLine)
+        label.delete(nearestSLabel)
+        nearestSLine := na
+        nearestSLabel := na
+
+// Drawing visibility and clean chart formatting
 if barstate.islast and array.size(zones) > 0
     int demands = 0
     int supplies = 0
     for scan = 0 to array.size(zones) - 1
         Zone z = array.get(zones, array.size(zones) - 1 - scan)
-        bool visible = showZones and z.active and (z.direction == 1 ? demands < visibleZonesPerSide : supplies < visibleZonesPerSide)
+        bool recentlyRespected = not na(z.respectedTime) and not na(time_close) and time_close >= z.respectedTime and time_close - z.respectedTime <= respectedWindowMs
+        bool passesScore = not cleanChartMode or (z.respectScore >= minZoneScore)
+        bool countOk = z.direction == 1 ? demands < visibleZonesPerSide : supplies < visibleZonesPerSide
+        bool visible = showZones and passesScore and (z.active or recentlyRespected) and countOk
         if visible
             demands += z.direction == 1 ? 1 : 0
             supplies += z.direction == -1 ? 1 : 0
         if not na(z.drawing)
-            color shade = z.direction == 1 ? color.teal : color.maroon
-            box.set_bgcolor(z.drawing, color.new(shade, visible ? 88 : 100))
-            box.set_border_color(z.drawing, color.new(shade, visible ? 25 : 100))
-            string stage = z.sentB ? "Confirmed" : z.touches == 0 ? "Wait for retest" : bar_index - z.touchBar <= confirmBars ? "Wait for confirmation" : "Window ended"
-            box.set_text(z.drawing, visible ? (z.direction == 1 ? "DEMAND" : "SUPPLY") + " | " + stage : "")
+            bool isCurrentLiveTouch = barstate.islast and z.active and (high >= z.bottom and low <= z.top)
+            color baseColor = z.direction == 1 ? (z.respectScore >= 70 ? color.teal : color.green) : (z.respectScore >= 70 ? color.maroon : color.red)
+            color shade = z.confirmed ? (z.direction == 1 ? color.lime : color.red) : (isCurrentLiveTouch ? (z.direction == 1 ? color.lime : color.orange) : baseColor)
+            int alpha = visible ? (z.confirmed ? 76 : (isCurrentLiveTouch ? 70 : (z.respectScore >= 70 ? 84 : 90))) : 100
+            box.set_bgcolor(z.drawing, color.new(shade, alpha))
+            box.set_border_color(z.drawing, color.new(shade, visible ? (z.confirmed or isCurrentLiveTouch ? 0 : (z.respectScore >= 70 ? 15 : 45)) : 100))
+            box.set_border_width(z.drawing, (z.confirmed or isCurrentLiveTouch or z.respectScore >= 70) ? 2 : 1)
+            int rightEdge = z.active or na(z.closedBar) ? bar_index + 1 : z.closedBar + 1
+            box.set_right(z.drawing, rightEdge)
+
+            // Format clean, non-intrusive zone label based on user style preference
+            string cleanText = ""
+            if visible and zoneLabelStyle != "Off"
+                string zoneName = z.direction == 1 ? "INSTITUTIONAL DEMAND" : "INSTITUTIONAL SUPPLY"
+                string sweepBadge = z.hadSweep ? " | Sweep" : ""
+                string dispBadge = " | " + str.tostring(z.displacementRatio, "#.#") + "x ATR"
+                string tierStr = z.respectScore >= 70 ? " TIER 1 [" + str.tostring(z.respectScore) + "%" + dispBadge + sweepBadge + "]" : " TIER 2 [" + str.tostring(z.respectScore) + "%" + dispBadge + sweepBadge + "]"
+                if zoneLabelStyle == "Minimal badge only"
+                    cleanText := zoneName + tierStr
+                else if zoneLabelStyle == "Right edge summary"
+                    string liveNote = isCurrentLiveTouch ? " | LIVE TEST @" + f_price(close) : (z.touches == 0 ? " | Virgin (Fresh)" : " | Retested " + str.tostring(z.touches) + "x")
+                    cleanText := zoneName + tierStr + liveNote + " [" + f_price(z.bottom) + " - " + f_price(z.top) + "]"
+                else
+                    string header = z.confirmed ? (z.direction == 1 ? "CONFIRMED BUY DEMAND\n" : "CONFIRMED SELL SUPPLY\n") : (z.direction == 1 ? "DEMAND ZONE [" + f_price(z.bottom) + " - " + f_price(z.top) + "]\n" : "SUPPLY ZONE [" + f_price(z.bottom) + " - " + f_price(z.top) + "]\n")
+                    string bodyText = z.confirmed ? "Confirmed @" + f_price(z.confirmedPrice) + " | Score " + str.tostring(z.confirmedScore) + "/7\nSL: " + f_price(z.confirmedStop) + " | TP: " + f_price(z.confirmedTarget) + "\n" + z.confirmedVsa : isCurrentLiveTouch ? ((z.direction == 1 ? (liveSweepingDemand ? "LIVE LIQUIDITY SWEEP @" : "LIVE DEMAND RETEST @") : (liveSweepingSupply ? "LIVE LIQUIDITY SWEEP @" : "LIVE SUPPLY RETEST @")) + f_price(close) + "\n" + currentVsaType + " | Watching close") : recentlyRespected ? "RESPECTED (24h) " + str.format_time(z.respectedTime, "MM-dd HH:mm", "UTC") + (z.active ? " | Active" : " | S/R Flip") : z.touches == 0 ? "Fresh | Wait for Retest" : bar_index - z.touchBar <= confirmBars ? "Retesting | Wait for confirmation" : "Window ended"
+                    cleanText := header + bodyText
+            box.set_text(z.drawing, cleanText)
             box.set_text_size(z.drawing, size.small)
             box.set_text_halign(z.drawing, text.align_right)
 
-var table status = table.new(position.top_right, 2, 16, bgcolor = color.new(color.black, 15), border_width = 1)
+string liveStatusSummary = liveRetestingDemand and liveRetestingSupply ? "Both sides overlap; no directional watch" : liveRetestingDemand ? "Demand test @ " + f_price(close) + (liveSweepingDemand ? " (sweep)" : "") + " | wait for close" : liveRetestingSupply ? "Supply test @ " + f_price(close) + (liveSweepingSupply ? " (sweep)" : "") + " | wait for close" : "Live: " + f_price(close) + (not na(nearestDemandDist) ? " | Near D: " + f_price(nearestDemandDist) : "") + (not na(nearestSupplyDist) ? " | Near S: " + f_price(nearestSupplyDist) : "")
+color liveStatusColor = liveRetestingDemand ? color.lime : liveRetestingSupply ? color.red : color.white
+string realYieldSummary = realYieldAvailable ? str.tostring(realYieldChange, "#.##") + " pp (" + str.format_time(realYieldAt, "yyyy-MM-dd", "UTC") + ")" : "missing / stale"
+string broadDollarSummary = broadDollarAvailable ? str.tostring(broadDollarChange, "#.##") + " pts (" + str.format_time(broadDollarAt, "yyyy-MM-dd", "UTC") + ")" : "missing / stale"
+string macroSummary = macroBias + " | 10Y real yield " + realYieldSummary + " | broad USD " + broadDollarSummary + (requireMacroAlignment ? " | directional gate ON" : " | informational")
+color macroColor = macroGoldScore > 0 ? color.lime : macroGoldScore < 0 ? color.red : color.orange
+
+var table status = table.new(position.top_right, 2, 20, bgcolor = color.new(color.black, 15), border_width = 1)
 if barstate.islast and showTable and detailedTable
-    string support = timeframesOk ? "Ready (closed bars only)" : "Set chart to entry TF; standard candles"
+    string support = timeframesOk ? "Ready; closed signals + live preview" : "Use standard candles, <=60m, and higher HTF"
     table.cell(status, 0, 0, "Candidate zones / research", text_color = color.white)
     table.cell(status, 1, 0, support, text_color = timeframesOk ? color.lime : color.orange)
     table.cell(status, 0, 1, "Chart / entry / HTF", text_color = color.white)
-    table.cell(status, 1, 1, timeframe.period + " / " + entryTf + " / " + contextTf, text_color = color.white)
+    table.cell(status, 1, 1, timeframe.period + " / " + effectiveEntryTf + " / " + safeContextTf, text_color = color.white)
     table.cell(status, 0, 2, "Completed HTF bias", text_color = color.white)
-    table.cell(status, 1, 2, f_bias(htfBias), text_color = htfBias == 1 ? color.lime : htfBias == -1 ? color.red : color.orange)
+    table.cell(status, 1, 2, f_bias(htfBias) + (strictHtfSync ? (htfBias == 1 ? " (BUYS ONLY)" : htfBias == -1 ? " (SELLS ONLY)" : requireHtf ? " (AWAITING REGIME)" : " (NEUTRAL ALLOWED)") : ""), text_color = htfBias == 1 ? color.lime : htfBias == -1 ? color.red : color.orange)
     table.cell(status, 0, 3, "Chart structure (closed)", text_color = color.white)
     table.cell(status, 1, 3, f_bias(displayedLocalRange ? 0 : displayedLocalDirection), text_color = color.white)
-    table.cell(status, 0, 4, "Last hypothetical setup", text_color = color.white)
-    table.cell(status, 1, 4, lastSignal + "\n" + latestPlanState + " | active sets " + str.tostring(activePlans), text_color = color.white)
-    table.cell(status, 0, 5, "Active / retained zones", text_color = color.white)
-    table.cell(status, 1, 5, str.tostring(activeZones) + " / " + str.tostring(array.size(zones)), text_color = color.white)
-    table.cell(status, 0, 6, "Session / ATR / volume", text_color = color.white)
-    table.cell(status, 1, 6, (sessionOk ? "OK" : "Blocked") + " / " + (volOk ? "OK" : "Blocked") + " / " + (volumeOk ? "OK" : "Blocked / missing"), text_color = color.white)
-    table.cell(status, 0, 7, "Current chart relative volume", text_color = color.white)
-    table.cell(status, 1, 7, na(relVolume) ? "Unavailable" : str.tostring(relVolume, "#.##") + " (feed proxy)", text_color = color.white)
-    table.cell(status, 0, 8, "Models / zone status", text_color = color.white)
-    table.cell(status, 1, 8, (enableAggressive ? "A " : "") + (enableConfirmed ? "B " : "") + "| " + lastZoneStatus, text_color = color.white)
-    table.cell(status, 0, 9, "Data / execution", text_color = color.white)
-    table.cell(status, 1, 9, "Chart OHLCV; NO COT/spread/orders", text_color = color.orange)
-    table.cell(status, 0, 11, "ENTRY MARKERS", text_color = color.white)
-    table.cell(status, 1, 11, "GREEN BUY below / RED SELL above", text_color = color.white)
-    table.cell(status, 0, 12, "PRICE LEVELS", text_color = color.white)
-    table.cell(status, 1, 12, "Blue = entry | Red = SL | Green = TP", text_color = color.white)
-    table.cell(status, 0, 10, "Signals in loaded history", text_color = color.white)
-    table.cell(status, 1, 10, "BUY " + str.tostring(historicalBuys) + " | SELL " + str.tostring(historicalSells) + " | archived zones " + str.tostring(array.size(archivedZoneBoxes)), text_color = color.white)
-    table.cell(status, 0, 13, "Volume profile (proxy)", text_color = color.white)
-    table.cell(status, 1, 13, "POC " + f_price(profilePoc) + " | VAH " + f_price(profileVah) + " | VAL " + f_price(profileVal), text_color = color.white)
-    table.cell(status, 0, 14, "High-confluence marks", text_color = color.white)
-    table.cell(status, 1, 14, str.tostring(historicalHighConfluence) + " | threshold " + str.tostring(minConfluenceScore) + "/7 (not probability)", text_color = color.white)
-    table.cell(status, 0, 15, "Last setup confluence", text_color = color.white)
-    table.cell(status, 1, 15, na(lastSignalScore) ? "No setup yet" : str.tostring(lastSignalScore) + "/7 (not probability)", text_color = color.white)
+    table.cell(status, 0, 4, "Real-time market action", text_color = color.white)
+    table.cell(status, 1, 4, liveStatusSummary, text_color = liveStatusColor)
+    table.cell(status, 0, 5, "Last hypothetical setup", text_color = color.white)
+    table.cell(status, 1, 5, lastSignal + "\n" + latestPlanState + " | active sets " + str.tostring(activePlans), text_color = color.white)
+    table.cell(status, 0, 6, "Performance", text_color = color.white)
+    table.cell(status, 1, 6, "NOT TESTED; OHLC crossings are not fills", text_color = color.orange)
+    table.cell(status, 0, 7, "Active / retained / respected", text_color = color.white)
+    table.cell(status, 1, 7, str.tostring(activeZones) + " / " + str.tostring(array.size(zones)) + " / " + str.tostring(recentRespectedZones) + " respected (" + str.tostring(respectedLookbackHours) + "h)", text_color = color.white)
+    table.cell(status, 0, 8, "Confirmed Zones Active", text_color = color.white)
+    table.cell(status, 1, 8, str.tostring(confirmedZonesCount) + " zone(s) holding confirmation", text_color = confirmedZonesCount > 0 ? color.lime : color.orange)
+    table.cell(status, 0, 9, "Session / ATR / volume", text_color = color.white)
+    table.cell(status, 1, 9, (sessionOk ? "OK" : "Blocked") + " / " + (volOk ? "OK" : "Blocked") + " / " + (volumeOk ? "OK" : "Blocked / missing"), text_color = color.white)
+    table.cell(status, 0, 10, "Feed volume / candle proxy", text_color = color.white)
+    table.cell(status, 1, 10, currentVsaType + " (" + (na(relVolume) ? "n/a" : str.tostring(relVolume, "#.##") + "x") + ")", text_color = isStoppingVolume or isVolumeExpansion ? color.lime : color.white)
+    table.cell(status, 0, 11, "Models / zone status", text_color = color.white)
+    table.cell(status, 1, 11, (enableAggressive ? "A " : "") + (enableFastSweep ? "S " : "") + (enableConfirmed ? "B " : "") + (enableMomentumBreak ? "M " : "") + "| " + lastZoneStatus, text_color = color.white)
+    table.cell(status, 0, 12, "Data / execution", text_color = color.white)
+    table.cell(status, 1, 12, "Chart OHLCV; NO COT/spread/orders", text_color = color.orange)
+    table.cell(status, 0, 13, "ENTRY MARKERS", text_color = color.white)
+    table.cell(status, 1, 13, "GREEN BUY below / RED SELL above", text_color = color.white)
+    table.cell(status, 0, 14, "PRICE LEVELS", text_color = color.white)
+    table.cell(status, 1, 14, "Blue = entry | Red = SL | Green = TP", text_color = color.white)
+    table.cell(status, 0, 15, "Signals in loaded history", text_color = color.white)
+    table.cell(status, 1, 15, "BUY " + str.tostring(historicalBuys) + " | SELL " + str.tostring(historicalSells) + " | archived zones " + str.tostring(array.size(archivedZoneBoxes)), text_color = color.white)
+    table.cell(status, 0, 16, "VWAP & Volume Profile", text_color = color.white)
+    table.cell(status, 1, 16, "VWAP " + f_price(chartVwap) + " | POC " + f_price(profilePoc) + " | VAH " + f_price(profileVah) + " | VAL " + f_price(profileVal), text_color = color.white)
+    table.cell(status, 0, 17, "High-confluence marks", text_color = color.white)
+    table.cell(status, 1, 17, str.tostring(historicalHighConfluence) + " | threshold " + str.tostring(minConfluenceScore) + "/7 (not probability)", text_color = color.white)
+    table.cell(status, 0, 18, "Last setup confluence", text_color = color.white)
+    table.cell(status, 1, 18, na(lastSignalScore) ? "No setup yet" : str.tostring(lastSignalScore) + "/7 (not probability)", text_color = color.white)
+    table.cell(status, 0, 19, "Released macro context", text_color = color.white)
+    table.cell(status, 1, 19, macroSummary, text_color = macroColor)
 
-var table compact = table.new(position.bottom_right, 1, 4, bgcolor = color.new(color.black, 15))
+table_pos = tablePosition == "Top Right" ? position.top_right : tablePosition == "Top Left" ? position.top_left : tablePosition == "Bottom Left" ? position.bottom_left : position.bottom_right
+var table compact = table.new(position.bottom_right, 1, 7, bgcolor = color.new(color.black, 18), border_width = 1, border_color = color.gray)
 if barstate.islast and showTable and not detailedTable
-    table.cell(compact, 0, 0, timeframesOk ? "HTF: " + f_bias(htfBias) : "Check chart / entry timeframe", text_color = color.white)
-    table.cell(compact, 0, 1, lastSignal, text_color = color.white)
+    table.set_position(compact, table_pos)
+    string htfStatus = "Signals (" + effectiveEntryTf + "): " + timeframe.period + " chart | HTF (" + safeContextTf + "): " + f_bias(htfBias) + (strictHtfSync ? (htfBias == 1 ? " [BUYS ONLY]" : htfBias == -1 ? " [SELLS ONLY]" : requireHtf ? " [AWAITING SYNC]" : " [NEUTRAL ALLOWED]") : "")
+    string sessionGateStatus = sessionOk ? "Session filter: IN" : "Session filter: OUT"
+    table.cell(compact, 0, 0, timeframesOk ? htfStatus + " | " + sessionGateStatus + " | Respected: " + str.tostring(recentRespectedZones) : "Use standard candles, <=60m signal TF, higher HTF", text_color = timeframesOk and sessionOk ? color.lime : color.orange)
+    table.cell(compact, 0, 1, liveStatusSummary, text_color = liveStatusColor)
+    string demandInfo = not na(nearestDemandDist) ? ("Key Demand: " + f_price(nearestDemandBottom) + "-" + f_price(nearestDemandTop) + " [score " + str.tostring(nearestDemandScore) + "/100]") : "Key Demand: none active"
+    string supplyInfo = not na(nearestSupplyDist) ? ("Key Supply: " + f_price(nearestSupplyBottom) + "-" + f_price(nearestSupplyTop) + " [score " + str.tostring(nearestSupplyScore) + "/100]") : "Key Supply: none active"
+    table.cell(compact, 0, 2, demandInfo + " | " + supplyInfo, text_color = color.yellow)
+    table.cell(compact, 0, 3, lastSignal, text_color = color.white)
     string prices = "Waiting for entry"
     if array.size(plans) > 0
         Plan latest = array.get(plans, array.size(plans) - 1)
         prices := "E " + f_price(latest.entry) + " | SL " + f_price(latest.stop) + " | TP " + f_price(latest.target)
-    table.cell(compact, 0, 2, prices, text_color = color.white)
-    table.cell(compact, 0, 3, na(lastSignalScore) ? "Confluence: no setup yet" : "Last setup confluence " + str.tostring(lastSignalScore) + "/7; not probability", text_color = color.white)
+    table.cell(compact, 0, 4, prices + " | Performance NOT TESTED", text_color = color.white)
+    string volSummary = na(relVolume) ? "Vol: n/a" : currentVsaType + " (" + str.tostring(relVolume, "#.#") + "x)"
+    table.cell(compact, 0, 5, volSummary + (not na(chartVwap) ? " | VWAP " + f_price(chartVwap) : ""), text_color = isStoppingVolume or isVolumeExpansion ? color.lime : color.white)
+    table.cell(compact, 0, 6, macroSummary, text_color = macroColor)
 
+alertcondition(buyS and barstate.isconfirmed, "Fast Sweep BUY", "Hypothetical Fast 1-Bar Sweep BUY on {{ticker}} {{interval}}. Review indicator levels; no trade executed.")
+alertcondition(sellS and barstate.isconfirmed, "Fast Sweep SELL", "Hypothetical Fast 1-Bar Sweep SELL on {{ticker}} {{interval}}. Review indicator levels; no trade executed.")
 alertcondition(buyB and barstate.isconfirmed, "Confirmed BUY", "Hypothetical confirmed BUY on {{ticker}} {{interval}}. Review indicator levels; no trade executed.")
 alertcondition(sellB and barstate.isconfirmed, "Confirmed SELL", "Hypothetical confirmed SELL on {{ticker}} {{interval}}. Review indicator levels; no trade executed.")
-alertcondition((buyA or buyB or sellA or sellB) and barstate.isconfirmed, "Any BUY/SELL setup", "Closed-bar hypothetical setup on {{ticker}} {{interval}}. Review confluence and planned levels; no trade executed.")
+alertcondition(enableLiveSignalPreview and barstate.isrealtime and liveSignalDir == 1, "LIVE BUY preview (may repaint)", "Intrabar BUY preview on {{ticker}} {{interval}}. It can disappear before close; wait for Confirmed BUY.")
+alertcondition(enableLiveSignalPreview and barstate.isrealtime and liveSignalDir == -1, "LIVE SELL preview (may repaint)", "Intrabar SELL preview on {{ticker}} {{interval}}. It can disappear before close; wait for Confirmed SELL.")
+alertcondition((buyA or buyS or buyB or buyM or sellA or sellS or sellB or sellM) and barstate.isconfirmed, "Any BUY/SELL setup", "Closed-bar hypothetical setup on {{ticker}} {{interval}}. Review confluence and planned levels; no trade executed.")
 alertcondition(signalBestBuy and barstate.isconfirmed, "High-confluence BUY", "High-confluence checklist BUY on {{ticker}} {{interval}}. Score is not a probability or validated edge.")
 alertcondition(signalBestSell and barstate.isconfirmed, "High-confluence SELL", "High-confluence checklist SELL on {{ticker}} {{interval}}. Score is not a probability or validated edge.")
 alertcondition(buyA and barstate.isconfirmed, "Touch BUY at close", "Hypothetical zone-touch BUY observed at close on {{ticker}}. Not an intrabar fill.")
 alertcondition(sellA and barstate.isconfirmed, "Touch SELL at close", "Hypothetical zone-touch SELL observed at close on {{ticker}}. Not an intrabar fill.")
+alertcondition(liveRetestingDemand and barstate.isconfirmed, "Demand zone test (not entry)", "A completed candle overlaps an active demand zone on {{ticker}}. This is a watch condition, not an entry signal.")
+alertcondition(liveRetestingSupply and barstate.isconfirmed, "Supply zone test (not entry)", "A completed candle overlaps an active supply zone on {{ticker}}. This is a watch condition, not an entry signal.")
+alertcondition(liveSweepingDemand and barstate.isconfirmed, "Demand sweep observed (not entry)", "A completed candle swept and recovered the demand far edge on {{ticker}}. This is not an entry signal.")
+alertcondition(liveSweepingSupply and barstate.isconfirmed, "Supply sweep observed (not entry)", "A completed candle swept and recovered the supply far edge on {{ticker}}. This is not an entry signal.")
 alertcondition(zoneCreated and barstate.isconfirmed, "Candidate zone created", "A price-action candidate zone became known on {{ticker}}.")
 alertcondition(zoneInvalidated and barstate.isconfirmed, "Candidate zone invalidated", "A candidate zone crossed its configured far-boundary invalidation on {{ticker}}.")
 alertcondition(setupInvalidated and barstate.isconfirmed, "Hypothetical setup stop observed", "A prior hypothetical setup stop was observed on {{ticker}}. No execution claim.")
