@@ -8,8 +8,8 @@ int baseLookback = input.int(20, "Search last opposing candle", minval = 2, maxv
 float displacementAtr = input.float(0.7, "Break body minimum / prior ATR", minval = 0.1, step = 0.1, group = "Structure and zones")
 int zoneExpiryBars = input.int(96, "Zone expiry (bars)", minval = 4, maxval = 1000, group = "Structure and zones")
 int confirmationBars = input.int(2, "Bars allowed after first retest", minval = 0, maxval = 10, group = "Entry filters")
-bool useTrendFilter = input.bool(true, "Require EMA 50 / 200 trend", group = "Entry filters")
-bool useAdxFilter = input.bool(true, "Require ADX regime (avoid chop)", group = "Entry filters")
+bool useTrendFilter = input.bool(false, "Require EMA 50 / 200 trend", group = "Entry filters")
+bool useAdxFilter = input.bool(false, "Require ADX regime (avoid chop)", group = "Entry filters")
 int adxLength = input.int(14, "DI length", minval = 2, group = "Entry filters")
 int adxSmoothing = input.int(14, "ADX smoothing", minval = 2, group = "Entry filters")
 float minimumAdx = input.float(18.0, "Minimum ADX", minval = 1, step = 0.5, group = "Entry filters")
@@ -19,7 +19,7 @@ string newYorkSession = input.session("0800-1700", "New York local time", group 
 string londonTimezone = input.string("Europe/London", "London timezone", group = "Entry filters")
 string newYorkTimezone = input.string("America/New_York", "New York timezone", group = "Entry filters")
 float stopAtrBuffer = input.float(0.15, "Stop buffer / prior ATR", minval = 0.0, step = 0.05, group = "Risk and timing")
-float targetR = input.float(1.5, "Target R multiple", minval = 0.5, step = 0.25, group = "Risk and timing")
+float targetR = input.float(1.0, "Target R multiple", minval = 0.5, step = 0.25, group = "Risk and timing")
 float maxStopAtr = input.float(4.0, "Reject stops wider than ATR multiple", minval = 1.0, maxval = 20.0, step = 0.25, group = "Risk and timing")
 int cooldownBars = input.int(3, "Bars between signals", minval = 0, maxval = 100, group = "Risk and timing")
 int maxHoldBars = input.int(32, "Time stop (bars)", minval = 1, maxval = 500, group = "Risk and timing")
@@ -136,12 +136,13 @@ if barstate.isconfirmed
                     float buffer = math.max(priorAtr * stopAtrBuffer, syminfo.mintick)
                     signalEntry := close
                     signalDirection := zone.direction
-                    signalStop := zone.direction == 1 ? math.floor((zone.bottom - buffer) / syminfo.mintick) * syminfo.mintick : math.ceil((zone.top + buffer) / syminfo.mintick) * syminfo.mintick
+                    signalStop := zone.direction == 1 ? math.floor((zone.bottom - buffer) / syminfo.mintick + 1e-9) * syminfo.mintick : math.ceil((zone.top + buffer) / syminfo.mintick - 1e-9) * syminfo.mintick
                     float risk = signalDirection * (signalEntry - signalStop)
                     bool stopValid = signalDirection == 1 ? low > signalStop : high < signalStop
                     bool riskValid = risk > 4 * syminfo.mintick and risk <= maxStopAtr * priorAtr
                     if stopValid and riskValid
-                        signalTarget := signalEntry + signalDirection * risk * targetR
+                        float rawTarget = signalEntry + signalDirection * risk * targetR
+                        signalTarget := signalDirection == 1 ? math.floor(rawTarget / syminfo.mintick + 1e-9) * syminfo.mintick : math.ceil(rawTarget / syminfo.mintick - 1e-9) * syminfo.mintick
                         zone.signaled := true
                         generatedSignal := true
                         lastSignalBar := bar_index
@@ -213,7 +214,7 @@ if barstate.islast
     table.cell(status, 0, 4, "Current wait (hours)")
     table.cell(status, 1, 4, na(currentWaitHours) ? "No signal yet" : str.tostring(currentWaitHours, "#.#"))
     table.cell(status, 0, 5, "ADX / regime")
-    table.cell(status, 1, 5, str.tostring(adx, "#.0") + (regimeOk ? " | TREND" : " | CHOP FILTER"))
+    table.cell(status, 1, 5, str.tostring(adx, "#.0") + (not useAdxFilter ? " | ADX OFF" : regimeOk ? " | ADX PASS" : " | CHOP FILTER"))
     table.cell(status, 0, 6, "Entry model")
     table.cell(status, 1, 6, "Next-bar open | 1st retest")
 

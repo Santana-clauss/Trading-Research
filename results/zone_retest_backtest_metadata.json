@@ -7,6 +7,92 @@
     "usable_ohlc_rows": 4502,
     "missing_ohlc_percent": 20.82
   },
+  "terminal_states": {
+    "price_action_target_1R": {
+      "open_position_at_end": false,
+      "pending_entry_at_end": false
+    },
+    "price_action_target_1.5R": {
+      "open_position_at_end": false,
+      "pending_entry_at_end": false
+    },
+    "price_action_target_2R": {
+      "open_position_at_end": false,
+      "pending_entry_at_end": false
+    },
+    "trend_target_1R": {
+      "open_position_at_end": false,
+      "pending_entry_at_end": false
+    },
+    "trend_target_1.5R": {
+      "open_position_at_end": false,
+      "pending_entry_at_end": false
+    },
+    "trend_target_2R": {
+      "open_position_at_end": false,
+      "pending_entry_at_end": false
+    },
+    "adx_only_target_1R": {
+      "open_position_at_end": false,
+      "pending_entry_at_end": false
+    },
+    "adx_only_target_1.5R": {
+      "open_position_at_end": false,
+      "pending_entry_at_end": false
+    },
+    "adx_only_target_2R": {
+      "open_position_at_end": false,
+      "pending_entry_at_end": false
+    },
+    "session_only_target_1R": {
+      "open_position_at_end": false,
+      "pending_entry_at_end": false
+    },
+    "session_only_target_1.5R": {
+      "open_position_at_end": false,
+      "pending_entry_at_end": false
+    },
+    "session_only_target_2R": {
+      "open_position_at_end": false,
+      "pending_entry_at_end": false
+    },
+    "trend_adx_target_1R": {
+      "open_position_at_end": false,
+      "pending_entry_at_end": false
+    },
+    "trend_adx_target_1.5R": {
+      "open_position_at_end": false,
+      "pending_entry_at_end": false
+    },
+    "trend_adx_target_2R": {
+      "open_position_at_end": false,
+      "pending_entry_at_end": false
+    },
+    "adx_london_ny_target_1R": {
+      "open_position_at_end": false,
+      "pending_entry_at_end": false
+    },
+    "adx_london_ny_target_1.5R": {
+      "open_position_at_end": false,
+      "pending_entry_at_end": false
+    },
+    "adx_london_ny_target_2R": {
+      "open_position_at_end": false,
+      "pending_entry_at_end": false
+    },
+    "trend_adx_london_ny_target_1R": {
+      "open_position_at_end": false,
+      "pending_entry_at_end": false
+    },
+    "trend_adx_london_ny_target_1.5R": {
+      "open_position_at_end": false,
+      "pending_entry_at_end": false
+    },
+    "trend_adx_london_ny_target_2R": {
+      "open_position_at_end": false,
+      "pending_entry_at_end": false
+    }
+  },
   "first_bar_utc": "2026-09-02T04:00:00+00:00",
   "last_bar_utc": "2026-11-11T09:15:00+00:00",
   "holdout_start_utc": "2026-10-21T14:45:00+00:00",
@@ -16,5 +102,5 @@
   "fill_note": "Close signal, next-bar-open entry, 2 ticks adverse slippage each side; ambiguous stop/target bars resolve to stop.",
   "commission_note": "0.002 percent of reference price per side; replace with actual broker contract/feed costs.",
   "strategy_note": "Causal confirmed 2/2 pivots, 0.7 ATR displacement, last opposing candle zone, first retest rejection, fixed bracket, no HTF lookahead.",
-  "selection_note": "Predeclared filter presets and R targets are descriptive comparisons, not optimized recommendations."
+  "selection_note": "Fixed filter presets and R targets are descriptive comparisons; selecting a row after review creates multiple-comparison bias."
 }

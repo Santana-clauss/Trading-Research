@@ -1,0 +1,601 @@
+//@version=6
+indicator("XAU/USD Supply & Demand Zone Mapper", shorttitle = "XAU S/D Mapper", overlay = true, max_boxes_count = 100, max_lines_count = 40, max_labels_count = 100, max_bars_back = 1000)
+
+string gStructure = "01 Structure and zone formation"
+int externalLeft = input.int(5, "External pivot left bars", minval = 2, maxval = 20, group = gStructure)
+int externalRight = input.int(5, "External pivot confirmation bars", minval = 2, maxval = 20, group = gStructure)
+int internalLeft = input.int(2, "Internal pivot left bars", minval = 1, maxval = 10, group = gStructure)
+int internalRight = input.int(2, "Internal pivot confirmation bars", minval = 1, maxval = 10, group = gStructure)
+string zoneStructure = input.string("External", "Create zones from", options = ["External", "External then internal"], group = gStructure)
+int originLookback = input.int(20, "Last opposing candle search", minval = 2, maxval = 100, group = gStructure)
+string boundaryMode = input.string("Full candle", "Zone boundaries", options = ["Full candle", "Body"], group = gStructure)
+int atrLength = input.int(14, "ATR length", minval = 2, maxval = 100, group = gStructure)
+float minimumDepartureAtr = input.float(0.7, "Minimum displacement body / prior ATR", minval = 0.1, step = 0.1, group = gStructure)
+bool requireLiquiditySweep = input.bool(false, "Require a prior swing sweep-and-reclaim proxy", group = gStructure)
+
+string gLiquidity = "02 Liquidity references (price proxies)"
+bool showEqualLevels = input.bool(false, "Show equal highs/lows and sweep marks", group = gLiquidity)
+float equalToleranceAtr = input.float(0.1, "Equal-high/low tolerance / prior ATR", minval = 0.01, step = 0.01, group = gLiquidity)
+int sweepLookback = input.int(20, "Sweep proxy lookback bars", minval = 2, maxval = 100, group = gLiquidity)
+bool showDayLevels = input.bool(false, "Show previous day high/low", group = gLiquidity)
+bool showWeekLevels = input.bool(false, "Show previous week high/low", group = gLiquidity)
+bool showSessionLevels = input.bool(false, "Show current/completed session high/low", group = gLiquidity)
+string asiaSession = input.session("0900-1800", "Asia session", group = gLiquidity)
+string asiaTimezone = input.string("Asia/Tokyo", "Asia timezone", group = gLiquidity)
+string londonSession = input.session("0800-1700", "London session", group = gLiquidity)
+string londonTimezone = input.string("Europe/London", "London timezone", group = gLiquidity)
+string newYorkSession = input.session("0800-1700", "New York session", group = gLiquidity)
+string newYorkTimezone = input.string("America/New_York", "New York timezone", group = gLiquidity)
+
+string gContext = "03 Multi-timeframe candidate zones"
+bool showH4 = input.bool(false, "Show H4 zones", group = gContext)
+bool showH1 = input.bool(false, "Show H1 zones", group = gContext)
+bool showM15 = input.bool(true, "Show M15 zones", group = gContext)
+bool showM5 = input.bool(false, "Show M5 zones", group = gContext)
+bool useRelativeVolume = input.bool(true, "Include chart-feed relative volume when available", group = gContext)
+bool requireRelativeVolume = input.bool(false, "Require relative volume for zone creation", group = gContext)
+int volumeLength = input.int(20, "Prior volume average length", minval = 2, maxval = 200, group = gContext)
+float relativeVolumeMinimum = input.float(1.2, "Relative volume expansion threshold", minval = 0.1, step = 0.1, group = gContext)
+
+string gLifecycle = "04 Lifecycle and scoring"
+string invalidationMode = input.string("Close", "Far-edge invalidation", options = ["Close", "Wick"], group = gLifecycle)
+int zoneExpiryBars = input.int(150, "Zone expiry (source-timeframe bars)", minval = 5, maxval = 2000, group = gLifecycle)
+int maxZones = input.int(40, "Maximum local zones retained", minval = 5, maxval = 80, group = gLifecycle)
+int minimumDisplayScore = input.int(35, "Minimum heuristic score to display", minval = 0, maxval = 100, step = 5, group = gLifecycle)
+bool showDemand = input.bool(true, "Show demand candidates", group = gLifecycle)
+bool showSupply = input.bool(true, "Show supply candidates", group = gLifecycle)
+bool showZoneLabels = input.bool(false, "Show text inside zones", group = gLifecycle)
+bool showDetailedLabels = input.bool(false, "Show scoring clues in zone labels", group = gLifecycle)
+bool showStructureLabels = input.bool(false, "Show confirmed HH/HL/LH/LL and BOS/CHoCH", group = gLifecycle)
+bool showStatusTable = input.bool(false, "Show status and data caveats", group = gLifecycle)
+string tablePositionInput = input.string("Top Right", "Status table position", options = ["Top Right", "Top Left", "Bottom Right", "Bottom Left"], group = gLifecycle)
+
+type Zone
+    float top
+    float bottom
+    int direction
+    int bornBar
+    int bornTime
+    int score
+    int touches = 0
+    bool inside = false
+    bool active = true
+    bool mitigated = false
+    bool reactionScored = false
+    bool orderBlockPattern = false
+    string status = "Fresh"
+    string scoreDetails = ""
+    box drawing = na
+
+type MtfLayer
+    int sourceTime = na
+    int endedAt = na
+    box drawing = na
+
+f_structure(int leftBars, int rightBars) =>
+    var float swingHigh = na
+    var float swingLow = na
+    var float previousHigh = na
+    var float previousLow = na
+    var bool highUsed = false
+    var bool lowUsed = false
+    var int direction = 0
+    float pivotHigh = ta.pivothigh(high, leftBars, rightBars)
+    float pivotLow = ta.pivotlow(low, leftBars, rightBars)
+    int event = 0
+    bool brokeHigh = not na(swingHigh) and not highUsed and close > swingHigh
+    bool brokeLow = not na(swingLow) and not lowUsed and close < swingLow
+    if brokeHigh and not brokeLow
+        event := direction == -1 ? 2 : 1
+        direction := 1
+        highUsed := true
+    else if brokeLow and not brokeHigh
+        event := direction == 1 ? -2 : -1
+        direction := -1
+        lowUsed := true
+    string highTag = ""
+    string lowTag = ""
+    if not na(pivotHigh)
+        previousHigh := swingHigh
+        highTag := na(swingHigh) ? "SH" : pivotHigh > swingHigh ? "HH" : "LH"
+        swingHigh := pivotHigh
+        highUsed := false
+    if not na(pivotLow)
+        previousLow := swingLow
+        lowTag := na(swingLow) ? "SL" : pivotLow > swingLow ? "HL" : "LL"
+        swingLow := pivotLow
+        lowUsed := false
+    [direction, event, swingHigh, swingLow, pivotHigh, pivotLow, previousHigh, previousLow, highTag, lowTag]
+
+f_session_levels(string sessionHours, string timezone) =>
+    var float runningHigh = na
+    var float runningLow = na
+    var float completedHigh = na
+    var float completedLow = na
+    var bool wasInSession = false
+    bool inSession = not na(time(timeframe.period, sessionHours + ":1234567", timezone))
+    if inSession
+        runningHigh := wasInSession ? math.max(nz(runningHigh, high), high) : high
+        runningLow := wasInSession ? math.min(nz(runningLow, low), low) : low
+    else if wasInSession
+        completedHigh := runningHigh
+        completedLow := runningLow
+        runningHigh := na
+        runningLow := na
+    wasInSession := inSession
+    [inSession ? runningHigh : completedHigh, inSession ? runningLow : completedLow, inSession]
+
+f_zone_snapshot(int leftBars, int rightBars, int atrLen, float minDeparture, int originBars, int sweepBars, int volLen, float volMinimum, int lifeBars, string invalidation, bool requireVolume, bool requireSweep, bool includeVolume) =>
+    [bias, event, swingHigh, swingLow, pivotHigh, pivotLow, previousHigh, previousLow, highTag, lowTag] = f_structure(leftBars, rightBars)
+    var float demandTop = na
+    var float demandBottom = na
+    var int demandBornBar = na
+    var int demandBornTime = na
+    var int demandScore = na
+    var int demandInitialScore = na
+    var int demandTouches = 0
+    var int demandState = 0
+    var bool demandActive = false
+    var bool demandInside = false
+    var bool demandReactionScored = false
+    var bool demandOrderBlockPattern = false
+    var float supplyTop = na
+    var float supplyBottom = na
+    var int supplyBornBar = na
+    var int supplyBornTime = na
+    var int supplyScore = na
+    var int supplyInitialScore = na
+    var int supplyTouches = 0
+    var int supplyState = 0
+    var bool supplyActive = false
+    var bool supplyInside = false
+    var bool supplyReactionScored = false
+    var bool supplyOrderBlockPattern = false
+    float priorAtr = ta.atr(atrLen)[1]
+    float priorVolume = ta.sma(volume[1], volLen)
+    float relativeVolume = not na(priorVolume) and priorVolume > 0 and not na(volume) and volume > 0 ? volume / priorVolume : na
+    if demandActive
+        bool broken = invalidation == "Close" ? close < demandBottom : low < demandBottom
+        bool expired = not na(demandBornBar) and bar_index - demandBornBar > lifeBars
+        if broken or expired
+            demandActive := false
+            demandState := broken ? 4 : 5
+        else
+            bool overlap = bar_index > demandBornBar and high >= demandBottom and low <= demandTop
+            bool newVisit = overlap and not demandInside
+            if newVisit
+                demandTouches += 1
+                demandScore := math.max(0, demandScore - (demandTouches == 1 ? 10 : 15))
+                demandState := demandTouches == 1 ? 1 : 2
+            if overlap and not demandReactionScored and close > open and high > low and (close - low) / (high - low) >= 0.65
+                demandScore := math.min(100, demandScore + 5)
+                demandReactionScored := true
+                demandState := 3
+            if demandTouches > 0 and not overlap
+                demandState := demandTouches > 1 ? 2 : 3
+            demandInside := overlap
+    if supplyActive
+        bool broken = invalidation == "Close" ? close > supplyTop : high > supplyTop
+        bool expired = not na(supplyBornBar) and bar_index - supplyBornBar > lifeBars
+        if broken or expired
+            supplyActive := false
+            supplyState := broken ? 4 : 5
+        else
+            bool overlap = bar_index > supplyBornBar and high >= supplyBottom and low <= supplyTop
+            bool newVisit = overlap and not supplyInside
+            if newVisit
+                supplyTouches += 1
+                supplyScore := math.max(0, supplyScore - (supplyTouches == 1 ? 10 : 15))
+                supplyState := supplyTouches == 1 ? 1 : 2
+            if overlap and not supplyReactionScored and close < open and high > low and (high - close) / (high - low) >= 0.65
+                supplyScore := math.min(100, supplyScore + 5)
+                supplyReactionScored := true
+                supplyState := 3
+            if supplyTouches > 0 and not overlap
+                supplyState := supplyTouches > 1 ? 2 : 3
+            supplyInside := overlap
+    bool displacementValid = not na(priorAtr) and priorAtr > 0 and not na(event) and event != 0 and math.abs(close - open) / priorAtr >= minDeparture and (event > 0 ? close > open : close < open)
+    bool volumePass = not requireVolume or (not na(relativeVolume) and relativeVolume >= volMinimum)
+    if displacementValid and volumePass
+        int direction = event > 0 ? 1 : -1
+        int origin = na
+        for offset = 1 to originBars
+            bool opposing = direction == 1 ? close[offset] < open[offset] : close[offset] > open[offset]
+            if na(origin) and opposing
+                origin := offset
+        if not na(origin)
+            float top = boundaryMode == "Full candle" ? high[origin] : math.max(open[origin], close[origin])
+            float bottom = boundaryMode == "Full candle" ? low[origin] : math.min(open[origin], close[origin])
+            bool departed = top > bottom and (direction == 1 ? close > top : close < bottom)
+            if departed
+                bool swept = direction == 1 ? (not na(swingLow) and ta.lowest(low, sweepBars) < swingLow and close > swingLow) : (not na(swingHigh) and ta.highest(high, sweepBars) > swingHigh and close < swingHigh)
+                bool gap = direction == 1 ? low > high[2] : high < low[2]
+                float departureRatio = math.abs(close - open) / priorAtr
+                if not requireSweep or swept
+                    int departurePoints = int(math.min(20.0, math.round(math.min(departureRatio / 1.5, 1.0) * 20.0)))
+                    int sweepPoints = swept ? 15 : 0
+                    int volumePoints = includeVolume and not na(relativeVolume) and relativeVolume >= volMinimum ? 10 : 0
+                    int gapPoints = gap ? 10 : 0
+                    int baseScore = math.min(95, 20 + departurePoints + sweepPoints + volumePoints + gapPoints + 10)
+                    bool orderBlockPattern = departureRatio >= 1.0 and (swept or gap)
+                    if direction == 1
+                        demandTop := top
+                        demandBottom := bottom
+                        demandBornBar := bar_index
+                        demandBornTime := time_close
+                        demandScore := baseScore
+                        demandInitialScore := baseScore
+                        demandTouches := 0
+                        demandState := 0
+                        demandActive := true
+                        demandInside := false
+                        demandReactionScored := false
+                        demandOrderBlockPattern := orderBlockPattern
+                    else
+                        supplyTop := top
+                        supplyBottom := bottom
+                        supplyBornBar := bar_index
+                        supplyBornTime := time_close
+                        supplyScore := baseScore
+                        supplyInitialScore := baseScore
+                        supplyTouches := 0
+                        supplyState := 0
+                        supplyActive := true
+                        supplyInside := false
+                        supplyReactionScored := false
+                        supplyOrderBlockPattern := orderBlockPattern
+    [demandTop[1], demandBottom[1], demandActive[1], demandScore[1], demandTouches[1], demandBornTime[1], demandState[1], supplyTop[1], supplyBottom[1], supplyActive[1], supplyScore[1], supplyTouches[1], supplyBornTime[1], supplyState[1], bias[1], event[1], demandOrderBlockPattern[1], supplyOrderBlockPattern[1], demandInitialScore[1], supplyInitialScore[1]]
+
+f_state_name(int state) =>
+    state == 1 ? "First retest" : state == 2 ? "Multiple retests" : state == 3 ? "Mitigated" : state == 4 ? "Invalidated" : state == 5 ? "Expired" : "Fresh"
+
+f_event_name(int event) =>
+    event == 2 ? "CHoCH" : event == -2 ? "CHoCH" : event == 1 ? "BOS" : event == -1 ? "BOS" : "None"
+
+f_bias_name(int bias) =>
+    bias == 1 ? "Bullish" : bias == -1 ? "Bearish" : "Neutral"
+
+f_layer(MtfLayer layer, int sourceTime, float top, float bottom, bool active, int score, int initialScore, int touches, int state, bool orderBlockPattern, bool showLabels, string timeframeName, int minimumScore, bool enabled, color baseColor) =>
+    bool visible = enabled and not na(sourceTime) and not na(top) and not na(bottom) and not na(initialScore) and initialScore >= minimumScore
+    if not visible
+        if not na(layer.drawing)
+            box.delete(layer.drawing)
+            layer.drawing := na
+        layer.sourceTime := na
+        layer.endedAt := na
+    else
+        if na(layer.drawing) or layer.sourceTime != sourceTime
+            if not na(layer.drawing)
+                box.delete(layer.drawing)
+            layer.drawing := box.new(left = sourceTime, top = top, right = time_close, bottom = bottom, xloc = xloc.bar_time, bgcolor = color.new(baseColor, active ? (touches == 0 ? 78 : 86) : 92), border_color = active ? baseColor : color.gray)
+            layer.sourceTime := sourceTime
+            layer.endedAt := na
+        if active
+            layer.endedAt := na
+            box.set_right(layer.drawing, time_close)
+        else if na(layer.endedAt)
+            layer.endedAt := time_close
+            box.set_right(layer.drawing, layer.endedAt)
+        box.set_top(layer.drawing, top)
+        box.set_bottom(layer.drawing, bottom)
+        box.set_bgcolor(layer.drawing, color.new(active ? baseColor : color.gray, active ? (touches == 0 ? 78 : 86) : 92))
+        box.set_border_color(layer.drawing, active ? baseColor : color.gray)
+        box.set_text_color(layer.drawing, active ? baseColor : color.gray)
+        box.set_text(layer.drawing, showLabels ? timeframeName + " " + (baseColor == color.green ? "DEMAND" : "SUPPLY") + " | " + f_state_name(state) + (orderBlockPattern ? " | OB-pattern candidate" : "") + "\nHeuristic " + str.tostring(score) + "/100" : "")
+    layer
+
+var array<Zone> zones = array.new<Zone>()
+var array<label> structureLabels = array.new<label>()
+var float equalHighLevel = na
+var float equalLowLevel = na
+var float previousPivotHigh = na
+var float previousPivotLow = na
+var bool equalHighActive = false
+var bool equalLowActive = false
+var string latestExternalEvent = "No external break"
+var string latestInternalEvent = "No internal break"
+var int demandCreated = 0
+var int supplyCreated = 0
+var int localInvalidations = 0
+var int currentDemand = 0
+var int currentSupply = 0
+var int freshDemand = 0
+var int freshSupply = 0
+var int retestedDemand = 0
+var int retestedSupply = 0
+var MtfLayer h4DemandLayer = MtfLayer.new()
+var MtfLayer h4SupplyLayer = MtfLayer.new()
+var MtfLayer h1DemandLayer = MtfLayer.new()
+var MtfLayer h1SupplyLayer = MtfLayer.new()
+var MtfLayer m15DemandLayer = MtfLayer.new()
+var MtfLayer m15SupplyLayer = MtfLayer.new()
+var MtfLayer m5DemandLayer = MtfLayer.new()
+var MtfLayer m5SupplyLayer = MtfLayer.new()
+var table statusTable = table.new(position.top_right, 2, 11, bgcolor = color.new(color.black, 14), border_width = 1)
+
+if barstate.isfirst and not chart.is_standard
+    runtime.error("Use standard candles; synthetic bars distort candidate-zone boundaries.")
+
+[externalBias, externalEvent, externalHigh, externalLow, externalPivotHigh, externalPivotLow, priorExternalHigh, priorExternalLow, externalHighTag, externalLowTag] = f_structure(externalLeft, externalRight)
+[internalBias, internalEvent, internalHigh, internalLow, internalPivotHigh, internalPivotLow, priorInternalHigh, priorInternalLow, internalHighTag, internalLowTag] = f_structure(internalLeft, internalRight)
+
+[h4DemandTop, h4DemandBottom, h4DemandActive, h4DemandScore, h4DemandTouches, h4DemandTime, h4DemandState, h4SupplyTop, h4SupplyBottom, h4SupplyActive, h4SupplyScore, h4SupplyTouches, h4SupplyTime, h4SupplyState, h4Bias, h4Event, h4DemandOb, h4SupplyOb, h4DemandInitialScore, h4SupplyInitialScore] = request.security(ticker.standard(syminfo.tickerid), "240", f_zone_snapshot(externalLeft, externalRight, atrLength, minimumDepartureAtr, originLookback, sweepLookback, volumeLength, relativeVolumeMinimum, zoneExpiryBars, invalidationMode, requireRelativeVolume, requireLiquiditySweep, useRelativeVolume), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+[h1DemandTop, h1DemandBottom, h1DemandActive, h1DemandScore, h1DemandTouches, h1DemandTime, h1DemandState, h1SupplyTop, h1SupplyBottom, h1SupplyActive, h1SupplyScore, h1SupplyTouches, h1SupplyTime, h1SupplyState, h1Bias, h1Event, h1DemandOb, h1SupplyOb, h1DemandInitialScore, h1SupplyInitialScore] = request.security(ticker.standard(syminfo.tickerid), "60", f_zone_snapshot(externalLeft, externalRight, atrLength, minimumDepartureAtr, originLookback, sweepLookback, volumeLength, relativeVolumeMinimum, zoneExpiryBars, invalidationMode, requireRelativeVolume, requireLiquiditySweep, useRelativeVolume), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+[m15DemandTop, m15DemandBottom, m15DemandActive, m15DemandScore, m15DemandTouches, m15DemandTime, m15DemandState, m15SupplyTop, m15SupplyBottom, m15SupplyActive, m15SupplyScore, m15SupplyTouches, m15SupplyTime, m15SupplyState, m15Bias, m15Event, m15DemandOb, m15SupplyOb, m15DemandInitialScore, m15SupplyInitialScore] = request.security(ticker.standard(syminfo.tickerid), "15", f_zone_snapshot(externalLeft, externalRight, atrLength, minimumDepartureAtr, originLookback, sweepLookback, volumeLength, relativeVolumeMinimum, zoneExpiryBars, invalidationMode, requireRelativeVolume, requireLiquiditySweep, useRelativeVolume), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+[m5DemandTop, m5DemandBottom, m5DemandActive, m5DemandScore, m5DemandTouches, m5DemandTime, m5DemandState, m5SupplyTop, m5SupplyBottom, m5SupplyActive, m5SupplyScore, m5SupplyTouches, m5SupplyTime, m5SupplyState, m5Bias, m5Event, m5DemandOb, m5SupplyOb, m5DemandInitialScore, m5SupplyInitialScore] = request.security(ticker.standard(syminfo.tickerid), "5", f_zone_snapshot(externalLeft, externalRight, atrLength, minimumDepartureAtr, originLookback, sweepLookback, volumeLength, relativeVolumeMinimum, zoneExpiryBars, invalidationMode, requireRelativeVolume, requireLiquiditySweep, useRelativeVolume), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+[previousDayHigh, previousDayLow] = request.security(ticker.standard(syminfo.tickerid), "D", [high[1], low[1]], gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+[previousWeekHigh, previousWeekLow] = request.security(ticker.standard(syminfo.tickerid), "W", [high[1], low[1]], gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+[asiaHigh, asiaLow, asiaInProgress] = f_session_levels(asiaSession, asiaTimezone)
+[londonHigh, londonLow, londonInProgress] = f_session_levels(londonSession, londonTimezone)
+[newYorkHigh, newYorkLow, newYorkInProgress] = f_session_levels(newYorkSession, newYorkTimezone)
+
+float priorAtr = ta.atr(atrLength)[1]
+float priorVolume = ta.sma(volume[1], volumeLength)
+float relativeVolume = not na(priorVolume) and priorVolume > 0 and not na(volume) and volume > 0 ? volume / priorVolume : na
+float departureRatio = not na(priorAtr) and priorAtr > 0 ? math.abs(close - open) / priorAtr : na
+float chartSeconds = timeframe.in_seconds()
+bool canUseH4 = timeframe.in_seconds("240") >= chartSeconds
+bool canUseH1 = timeframe.in_seconds("60") >= chartSeconds
+bool canUseM15 = timeframe.in_seconds("15") >= chartSeconds
+bool canUseM5 = timeframe.in_seconds("5") >= chartSeconds
+bool h4IsHigher = timeframe.in_seconds("240") > chartSeconds
+bool h1IsHigher = timeframe.in_seconds("60") > chartSeconds
+bool h4Aligned = h4IsHigher and h4Bias != 0
+bool h1Aligned = h1IsHigher and h1Bias != 0
+int selectedEvent = zoneStructure == "External" ? externalEvent : externalEvent != 0 ? externalEvent : internalEvent
+bool demandZoneCreated = false
+bool supplyZoneCreated = false
+bool localZoneInvalidated = false
+bool buySideSweep = false
+bool sellSideSweep = false
+
+if barstate.isconfirmed
+    bool priorDaySweepHigh = not na(previousDayHigh) and high > previousDayHigh and close < previousDayHigh
+    bool priorWeekSweepHigh = not na(previousWeekHigh) and high > previousWeekHigh and close < previousWeekHigh
+    bool priorDaySweepLow = not na(previousDayLow) and low < previousDayLow and close > previousDayLow
+    bool priorWeekSweepLow = not na(previousWeekLow) and low < previousWeekLow and close > previousWeekLow
+    bool equalHighSweep = equalHighActive and not na(equalHighLevel) and high > equalHighLevel and close < equalHighLevel
+    bool equalLowSweep = equalLowActive and not na(equalLowLevel) and low < equalLowLevel and close > equalLowLevel
+    bool sessionHighSweep = (not na(asiaHigh[1]) and high > asiaHigh[1] and close < asiaHigh[1]) or (not na(londonHigh[1]) and high > londonHigh[1] and close < londonHigh[1]) or (not na(newYorkHigh[1]) and high > newYorkHigh[1] and close < newYorkHigh[1])
+    bool sessionLowSweep = (not na(asiaLow[1]) and low < asiaLow[1] and close > asiaLow[1]) or (not na(londonLow[1]) and low < londonLow[1] and close > londonLow[1]) or (not na(newYorkLow[1]) and low < newYorkLow[1] and close > newYorkLow[1])
+    buySideSweep := equalHighSweep or priorDaySweepHigh or priorWeekSweepHigh or sessionHighSweep
+    sellSideSweep := equalLowSweep or priorDaySweepLow or priorWeekSweepLow or sessionLowSweep
+    if equalHighSweep
+        equalHighActive := false
+    if equalLowSweep
+        equalLowActive := false
+
+    if not na(externalPivotHigh)
+        if not na(previousPivotHigh) and not na(priorAtr) and math.abs(externalPivotHigh - previousPivotHigh) <= priorAtr * equalToleranceAtr
+            equalHighLevel := (externalPivotHigh + previousPivotHigh) / 2.0
+            equalHighActive := true
+        previousPivotHigh := externalPivotHigh
+    if not na(externalPivotLow)
+        if not na(previousPivotLow) and not na(priorAtr) and math.abs(externalPivotLow - previousPivotLow) <= priorAtr * equalToleranceAtr
+            equalLowLevel := (externalPivotLow + previousPivotLow) / 2.0
+            equalLowActive := true
+        previousPivotLow := externalPivotLow
+
+    if externalEvent != 0
+        latestExternalEvent := (externalEvent > 0 ? "Bullish " : "Bearish ") + f_event_name(externalEvent)
+    if internalEvent != 0
+        latestInternalEvent := (internalEvent > 0 ? "Bullish " : "Bearish ") + f_event_name(internalEvent)
+
+    if showStructureLabels and not na(externalPivotHigh)
+        label item = label.new(bar_index, externalPivotHigh, "External " + externalHighTag + " confirmed", style = label.style_label_down, color = color.new(color.orange, 15), textcolor = color.white, size = size.tiny)
+        array.push(structureLabels, item)
+    if showStructureLabels and not na(externalPivotLow)
+        label item = label.new(bar_index, externalPivotLow, "External " + externalLowTag + " confirmed", style = label.style_label_up, color = color.new(color.orange, 15), textcolor = color.white, size = size.tiny)
+        array.push(structureLabels, item)
+    if showStructureLabels and not na(internalPivotHigh)
+        label item = label.new(bar_index, internalPivotHigh, "Internal " + internalHighTag, style = label.style_label_down, color = color.new(color.silver, 25), textcolor = color.white, size = size.tiny)
+        array.push(structureLabels, item)
+    if showStructureLabels and not na(internalPivotLow)
+        label item = label.new(bar_index, internalPivotLow, "Internal " + internalLowTag, style = label.style_label_up, color = color.new(color.silver, 25), textcolor = color.white, size = size.tiny)
+        array.push(structureLabels, item)
+    if showStructureLabels and externalEvent != 0
+        label item = label.new(bar_index, externalEvent > 0 ? low : high, "External " + (externalEvent > 0 ? "Bullish " : "Bearish ") + f_event_name(externalEvent), style = externalEvent > 0 ? label.style_label_up : label.style_label_down, color = externalEvent > 0 ? color.teal : color.maroon, textcolor = color.white, size = size.tiny)
+        array.push(structureLabels, item)
+    if showStructureLabels and internalEvent != 0
+        label item = label.new(bar_index, internalEvent > 0 ? low : high, "Internal " + (internalEvent > 0 ? "Bullish " : "Bearish ") + f_event_name(internalEvent), style = internalEvent > 0 ? label.style_label_up : label.style_label_down, color = internalEvent > 0 ? color.new(color.teal, 30) : color.new(color.maroon, 30), textcolor = color.white, size = size.tiny)
+        array.push(structureLabels, item)
+    while array.size(structureLabels) > 90
+        label.delete(array.shift(structureLabels))
+
+    if array.size(zones) > 0
+        for index = 0 to array.size(zones) - 1
+            Zone zone = array.get(zones, index)
+            if zone.active
+                bool broken = zone.direction == 1 ? (invalidationMode == "Close" ? close < zone.bottom : low < zone.bottom) : (invalidationMode == "Close" ? close > zone.top : high > zone.top)
+                bool expired = bar_index - zone.bornBar > zoneExpiryBars
+                if broken or expired
+                    zone.active := false
+                    zone.status := broken ? "Invalidated" : "Expired"
+                    localZoneInvalidated := localZoneInvalidated or broken
+                    if broken
+                        localInvalidations += 1
+                    if not na(zone.drawing)
+                        box.set_right(zone.drawing, bar_index)
+                        box.set_bgcolor(zone.drawing, color.new(color.gray, 92))
+                        box.set_border_color(zone.drawing, color.gray)
+                        box.set_text(zone.drawing, showZoneLabels ? (zone.direction == 1 ? "DEMAND" : "SUPPLY") + " | " + zone.status + " | score " + str.tostring(zone.score) + "/100" : "")
+                else
+                    bool overlap = bar_index > zone.bornBar and high >= zone.bottom and low <= zone.top
+                    bool newVisit = overlap and not zone.inside
+                    if newVisit
+                        zone.touches += 1
+                        zone.score := math.max(0, zone.score - (zone.touches == 1 ? 10 : 15))
+                        zone.status := zone.touches == 1 ? "First retest" : "Multiple retests"
+                    bool reaction = overlap and not zone.reactionScored and (zone.direction == 1 ? close > open and high > low and (close - low) / (high - low) >= 0.65 : close < open and high > low and (high - close) / (high - low) >= 0.65)
+                    if reaction
+                        zone.score := math.min(100, zone.score + 5)
+                        zone.reactionScored := true
+                        zone.status := "Mitigated; reaction observed"
+                    if zone.touches > 0 and not overlap and not zone.reactionScored
+                        zone.mitigated := true
+                        zone.status := zone.touches > 1 ? "Multiple retests" : "Mitigated"
+                    zone.inside := overlap
+                    if not na(zone.drawing)
+                        box.set_right(zone.drawing, bar_index + 1)
+                        box.set_bgcolor(zone.drawing, color.new(zone.direction == 1 ? color.green : color.red, zone.touches == 0 ? 78 : 86))
+                        box.set_border_color(zone.drawing, zone.direction == 1 ? color.green : color.red)
+                        string labelText = (zone.direction == 1 ? "DEMAND" : "SUPPLY") + " candidate | " + timeframe.period + "\n" + zone.status + " | heuristic " + str.tostring(zone.score) + "/100"
+                        if zone.orderBlockPattern
+                            labelText += " | OB-pattern candidate"
+                        if showDetailedLabels
+                            labelText += "\n" + zone.scoreDetails
+                        box.set_text(zone.drawing, showZoneLabels ? labelText : "")
+            array.set(zones, index, zone)
+    currentDemand := 0
+    currentSupply := 0
+    freshDemand := 0
+    freshSupply := 0
+    retestedDemand := 0
+    retestedSupply := 0
+    if array.size(zones) > 0
+        for index = 0 to array.size(zones) - 1
+            Zone zone = array.get(zones, index)
+            if zone.active
+                if zone.direction == 1
+                    currentDemand += 1
+                    freshDemand += zone.touches == 0 ? 1 : 0
+                    retestedDemand += zone.touches > 0 ? 1 : 0
+                else
+                    currentSupply += 1
+                    freshSupply += zone.touches == 0 ? 1 : 0
+                    retestedSupply += zone.touches > 0 ? 1 : 0
+
+    bool alignedDeparture = selectedEvent > 0 ? close > open : selectedEvent < 0 and close < open
+    bool displacementOk = not na(departureRatio) and departureRatio >= minimumDepartureAtr and alignedDeparture
+    bool volumeAvailable = not na(relativeVolume)
+    bool volumeOk = not requireRelativeVolume or (volumeAvailable and relativeVolume >= relativeVolumeMinimum)
+    bool sellSideSweepInWindow = not na(externalLow) and ta.lowest(low, sweepLookback) < externalLow and close > externalLow
+    bool buySideSweepInWindow = not na(externalHigh) and ta.highest(high, sweepLookback) > externalHigh and close < externalHigh
+    bool sweptForZone = selectedEvent > 0 ? sellSideSweepInWindow : selectedEvent < 0 and buySideSweepInWindow
+    bool createZone = selectedEvent != 0 and displacementOk and volumeOk and (not requireLiquiditySweep or sweptForZone)
+    if createZone
+        int direction = selectedEvent > 0 ? 1 : -1
+        int origin = na
+        for offset = 1 to originLookback
+            bool opposing = direction == 1 ? close[offset] < open[offset] : close[offset] > open[offset]
+            if na(origin) and opposing
+                origin := offset
+        if not na(origin)
+            float top = boundaryMode == "Full candle" ? high[origin] : math.max(open[origin], close[origin])
+            float bottom = boundaryMode == "Full candle" ? low[origin] : math.min(open[origin], close[origin])
+            bool gap = direction == 1 ? low > high[2] : high < low[2]
+            bool departed = top > bottom and (direction == 1 ? close > top : close < bottom)
+            if departed
+                bool sweepProxy = direction == 1 ? sellSideSweepInWindow : buySideSweepInWindow
+                int displacementPoints = int(math.min(20.0, math.round(math.min(departureRatio / 1.5, 1.0) * 20.0)))
+                int volumePoints = useRelativeVolume and volumeAvailable and relativeVolume >= relativeVolumeMinimum ? 10 : 0
+                bool higherTimeframeAligned = (h4Aligned and h4Bias == direction) or (h1Aligned and h1Bias == direction)
+                int score = 20 + displacementPoints + (sweepProxy ? 15 : 0) + volumePoints + (gap ? 10 : 0) + (higherTimeframeAligned ? 10 : 0) + 10
+                bool orderBlockPattern = departureRatio >= 1.0 and (sweepProxy or gap)
+                bool duplicate = false
+                if array.size(zones) > 0
+                    for index = 0 to array.size(zones) - 1
+                        Zone oldZone = array.get(zones, index)
+                        if oldZone.active and oldZone.direction == direction
+                            float overlap = math.max(0.0, math.min(top, oldZone.top) - math.max(bottom, oldZone.bottom))
+                            float smallerWidth = math.min(top - bottom, oldZone.top - oldZone.bottom)
+                            if smallerWidth > 0 and overlap / smallerWidth >= 0.75
+                                duplicate := true
+                if not duplicate
+                    box zoneBox = na
+                    bool sideVisible = direction == 1 ? showDemand : showSupply
+                    if sideVisible and score >= minimumDisplayScore
+                        color zoneColor = direction == 1 ? color.green : color.red
+                        string name = direction == 1 ? "DEMAND candidate" : "SUPPLY candidate"
+                        string clueText = "Structure 20 | displacement " + str.tostring(displacementPoints) + "/20 | sweep " + (sweepProxy ? "yes" : "no") + " | RVOL " + (volumeAvailable ? str.tostring(relativeVolume, "#.##") + "x" : "n/a") + " | FVG " + (gap ? "yes" : "no") + " | HTF " + (higherTimeframeAligned ? "aligned" : "not aligned") + "\nNot order-book data or probability"
+                        string zoneLabelText = name + " | " + timeframe.period + "\nFresh | heuristic " + str.tostring(score) + "/100" + (orderBlockPattern ? "\nOB-pattern candidate" : "") + (showDetailedLabels ? "\n" + clueText : "")
+                        zoneBox := box.new(left = bar_index, top = top, right = bar_index + 1, bottom = bottom, bgcolor = color.new(zoneColor, 78), border_color = zoneColor, text = showZoneLabels ? zoneLabelText : "", text_color = zoneColor, text_size = size.tiny)
+                    string scoreDetails = "Structure 20 | displacement " + str.tostring(displacementPoints) + "/20 | sweep " + (sweepProxy ? "15" : "0") + " | volume " + str.tostring(volumePoints) + " | FVG " + str.tostring(gap ? 10 : 0) + " | HTF " + str.tostring(higherTimeframeAligned ? 10 : 0) + " | freshness 10 | reaction up to 5\nSweep and volume are price/feed proxies."
+                    Zone newZone = Zone.new(top, bottom, direction, bar_index, time_close, score, 0, false, true, false, false, orderBlockPattern, "Fresh", scoreDetails, zoneBox)
+                    array.push(zones, newZone)
+                    demandZoneCreated := direction == 1
+                    supplyZoneCreated := direction == -1
+                    if direction == 1
+                        demandCreated += 1
+                    else
+                        supplyCreated += 1
+                    if array.size(zones) > maxZones
+                        Zone oldest = array.shift(zones)
+                        if not na(oldest.drawing)
+                            box.delete(oldest.drawing)
+int activeZones = currentDemand + currentSupply
+float chartSecondsSafe = na(chartSeconds) ? 0 : chartSeconds
+bool showH4Layer = showH4 and timeframe.in_seconds("240") >= chartSecondsSafe
+bool showH1Layer = showH1 and timeframe.in_seconds("60") >= chartSecondsSafe
+bool showM15Layer = showM15 and timeframe.in_seconds("15") > chartSecondsSafe
+bool showM5Layer = showM5 and timeframe.in_seconds("5") >= chartSecondsSafe
+int h4DemandBonus = 0
+int h4SupplyBonus = 0
+int h1DemandBonus = canUseH4 and h4Bias == 1 ? 10 : 0
+int h1SupplyBonus = canUseH4 and h4Bias == -1 ? 10 : 0
+int m15DemandBonus = (canUseH1 and h1Bias == 1) or (canUseH4 and h4Bias == 1) ? 10 : 0
+int m15SupplyBonus = (canUseH1 and h1Bias == -1) or (canUseH4 and h4Bias == -1) ? 10 : 0
+int m5DemandBonus = (canUseM15 and m15Bias == 1) or (canUseH1 and h1Bias == 1) or (canUseH4 and h4Bias == 1) ? 10 : 0
+int m5SupplyBonus = (canUseM15 and m15Bias == -1) or (canUseH1 and h1Bias == -1) or (canUseH4 and h4Bias == -1) ? 10 : 0
+
+if barstate.islast
+    tablePositionValue = tablePositionInput == "Top Left" ? position.top_left : tablePositionInput == "Bottom Right" ? position.bottom_right : tablePositionInput == "Bottom Left" ? position.bottom_left : position.top_right
+    table.set_position(statusTable, tablePositionValue)
+    h4DemandLayer := f_layer(h4DemandLayer, h4DemandTime, h4DemandTop, h4DemandBottom, h4DemandActive, math.min(100, nz(h4DemandScore) + h4DemandBonus), nz(h4DemandInitialScore) + h4DemandBonus, h4DemandTouches, h4DemandState, h4DemandOb, showZoneLabels, "H4", minimumDisplayScore, showH4Layer and showDemand, color.green)
+    h4SupplyLayer := f_layer(h4SupplyLayer, h4SupplyTime, h4SupplyTop, h4SupplyBottom, h4SupplyActive, math.min(100, nz(h4SupplyScore) + h4SupplyBonus), nz(h4SupplyInitialScore) + h4SupplyBonus, h4SupplyTouches, h4SupplyState, h4SupplyOb, showZoneLabels, "H4", minimumDisplayScore, showH4Layer and showSupply, color.red)
+    h1DemandLayer := f_layer(h1DemandLayer, h1DemandTime, h1DemandTop, h1DemandBottom, h1DemandActive, math.min(100, nz(h1DemandScore) + h1DemandBonus), nz(h1DemandInitialScore) + h1DemandBonus, h1DemandTouches, h1DemandState, h1DemandOb, showZoneLabels, "H1", minimumDisplayScore, showH1Layer and showDemand, color.green)
+    h1SupplyLayer := f_layer(h1SupplyLayer, h1SupplyTime, h1SupplyTop, h1SupplyBottom, h1SupplyActive, math.min(100, nz(h1SupplyScore) + h1SupplyBonus), nz(h1SupplyInitialScore) + h1SupplyBonus, h1SupplyTouches, h1SupplyState, h1SupplyOb, showZoneLabels, "H1", minimumDisplayScore, showH1Layer and showSupply, color.red)
+    m15DemandLayer := f_layer(m15DemandLayer, m15DemandTime, m15DemandTop, m15DemandBottom, m15DemandActive, math.min(100, nz(m15DemandScore) + m15DemandBonus), nz(m15DemandInitialScore) + m15DemandBonus, m15DemandTouches, m15DemandState, m15DemandOb, showZoneLabels, "M15", minimumDisplayScore, showM15Layer and showDemand, color.green)
+    m15SupplyLayer := f_layer(m15SupplyLayer, m15SupplyTime, m15SupplyTop, m15SupplyBottom, m15SupplyActive, math.min(100, nz(m15SupplyScore) + m15SupplyBonus), nz(m15SupplyInitialScore) + m15SupplyBonus, m15SupplyTouches, m15SupplyState, m15SupplyOb, showZoneLabels, "M15", minimumDisplayScore, showM15Layer and showSupply, color.red)
+    m5DemandLayer := f_layer(m5DemandLayer, m5DemandTime, m5DemandTop, m5DemandBottom, m5DemandActive, math.min(100, nz(m5DemandScore) + m5DemandBonus), nz(m5DemandInitialScore) + m5DemandBonus, m5DemandTouches, m5DemandState, m5DemandOb, showZoneLabels, "M5", minimumDisplayScore, showM5Layer and showDemand, color.green)
+    m5SupplyLayer := f_layer(m5SupplyLayer, m5SupplyTime, m5SupplyTop, m5SupplyBottom, m5SupplyActive, math.min(100, nz(m5SupplyScore) + m5SupplyBonus), nz(m5SupplyInitialScore) + m5SupplyBonus, m5SupplyTouches, m5SupplyState, m5SupplyOb, showZoneLabels, "M5", minimumDisplayScore, showM5Layer and showSupply, color.red)
+    table.clear(statusTable, 0, 0, 1, 10)
+    if showStatusTable
+        table.cell(statusTable, 0, 0, "XAU/USD S/D candidates", bgcolor = color.new(color.blue, 55), text_color = color.white)
+        table.cell(statusTable, 1, 0, "No entries or order-book data", bgcolor = color.new(color.blue, 55), text_color = color.white)
+        table.cell(statusTable, 0, 1, "External structure")
+        table.cell(statusTable, 1, 1, f_bias_name(externalBias) + " | " + latestExternalEvent, text_color = externalBias > 0 ? color.teal : externalBias < 0 ? color.red : color.orange)
+        table.cell(statusTable, 0, 2, "Internal structure")
+        table.cell(statusTable, 1, 2, f_bias_name(internalBias) + " | " + latestInternalEvent)
+        table.cell(statusTable, 0, 3, "Local zones: demand/supply")
+        table.cell(statusTable, 1, 3, str.tostring(currentDemand) + " / " + str.tostring(currentSupply) + " | fresh " + str.tostring(freshDemand + freshSupply) + " | retested " + str.tostring(retestedDemand + retestedSupply))
+        table.cell(statusTable, 0, 4, "H4 / H1 context")
+        table.cell(statusTable, 1, 4, (canUseH4 ? f_bias_name(h4Bias) : "Below chart TF") + " / " + (canUseH1 ? f_bias_name(h1Bias) : "Below chart TF"))
+        table.cell(statusTable, 0, 5, "M15 / M5 context")
+        table.cell(statusTable, 1, 5, (canUseM15 ? f_bias_name(m15Bias) : "Below chart TF") + " / " + (canUseM5 ? f_bias_name(m5Bias) : "Below chart TF"))
+        table.cell(statusTable, 0, 6, "Structure / displacement")
+        table.cell(statusTable, 1, 6, "20 / up to 20 points | current break " + (na(departureRatio) ? "n/a" : str.tostring(departureRatio, "#.##") + " ATR"))
+        table.cell(statusTable, 0, 7, "Sweep / FVG / volume")
+        table.cell(statusTable, 1, 7, "15 / 10 / 10 points | RVOL " + (na(relativeVolume) ? "n/a" : str.tostring(relativeVolume, "#.##") + "x; feed proxy"))
+        table.cell(statusTable, 0, 8, "Freshness / reaction")
+        table.cell(statusTable, 1, 8, "10 / 5 points | total score is heuristic, not probability")
+        table.cell(statusTable, 0, 9, "Zones created / invalidated")
+        table.cell(statusTable, 1, 9, str.tostring(demandCreated) + " demand / " + str.tostring(supplyCreated) + " supply / " + str.tostring(localInvalidations) + " invalidated")
+        table.cell(statusTable, 0, 10, "Liquidity / data")
+        table.cell(statusTable, 1, 10, "BSL/SSL sweeps are OHLC proxies; spot volume may be tick volume", text_color = color.orange)
+
+bool newMtfCandidate = (showH4Layer and ((not na(h4DemandTime) and h4DemandTime != h4DemandTime[1]) or (not na(h4SupplyTime) and h4SupplyTime != h4SupplyTime[1]))) or (showH1Layer and ((not na(h1DemandTime) and h1DemandTime != h1DemandTime[1]) or (not na(h1SupplyTime) and h1SupplyTime != h1SupplyTime[1]))) or (showM15Layer and ((not na(m15DemandTime) and m15DemandTime != m15DemandTime[1]) or (not na(m15SupplyTime) and m15SupplyTime != m15SupplyTime[1]))) or (showM5Layer and ((not na(m5DemandTime) and m5DemandTime != m5DemandTime[1]) or (not na(m5SupplyTime) and m5SupplyTime != m5SupplyTime[1])))
+bool mtfCandidateInvalidated = (showH4Layer and ((h4DemandState == 4 and h4DemandState[1] != 4) or (h4SupplyState == 4 and h4SupplyState[1] != 4))) or (showH1Layer and ((h1DemandState == 4 and h1DemandState[1] != 4) or (h1SupplyState == 4 and h1SupplyState[1] != 4))) or (showM15Layer and ((m15DemandState == 4 and m15DemandState[1] != 4) or (m15SupplyState == 4 and m15SupplyState[1] != 4))) or (showM5Layer and ((m5DemandState == 4 and m5DemandState[1] != 4) or (m5SupplyState == 4 and m5SupplyState[1] != 4)))
+
+plot(showEqualLevels and equalHighActive ? equalHighLevel : na, "Equal highs / buy-side liquidity", color = color.new(color.orange, 0), linewidth = 2, style = plot.style_linebr)
+plot(showEqualLevels and equalLowActive ? equalLowLevel : na, "Equal lows / sell-side liquidity", color = color.new(color.aqua, 0), linewidth = 2, style = plot.style_linebr)
+plot(showDayLevels ? previousDayHigh : na, "Previous day high", color = color.new(color.orange, 40), linewidth = 1, style = plot.style_stepline)
+plot(showDayLevels ? previousDayLow : na, "Previous day low", color = color.new(color.aqua, 40), linewidth = 1, style = plot.style_stepline)
+plot(showWeekLevels ? previousWeekHigh : na, "Previous week high", color = color.new(color.red, 35), linewidth = 1, style = plot.style_stepline)
+plot(showWeekLevels ? previousWeekLow : na, "Previous week low", color = color.new(color.teal, 35), linewidth = 1, style = plot.style_stepline)
+plot(showSessionLevels ? asiaHigh : na, "Asia session high (current/completed)", color = color.new(color.blue, 45), linewidth = 1, style = plot.style_linebr)
+plot(showSessionLevels ? asiaLow : na, "Asia session low (current/completed)", color = color.new(color.blue, 45), linewidth = 1, style = plot.style_linebr)
+plot(showSessionLevels ? londonHigh : na, "London session high (current/completed)", color = color.new(color.green, 40), linewidth = 1, style = plot.style_linebr)
+plot(showSessionLevels ? londonLow : na, "London session low (current/completed)", color = color.new(color.green, 40), linewidth = 1, style = plot.style_linebr)
+plot(showSessionLevels ? newYorkHigh : na, "New York session high (current/completed)", color = color.new(color.yellow, 40), linewidth = 1, style = plot.style_linebr)
+plot(showSessionLevels ? newYorkLow : na, "New York session low (current/completed)", color = color.new(color.yellow, 40), linewidth = 1, style = plot.style_linebr)
+plotshape(showEqualLevels and buySideSweep, title = "Buy-side liquidity sweep proxy", style = shape.circle, location = location.abovebar, color = color.orange, text = "BSL", textcolor = color.white, size = size.tiny)
+plotshape(showEqualLevels and sellSideSweep, title = "Sell-side liquidity sweep proxy", style = shape.circle, location = location.belowbar, color = color.aqua, text = "SSL", textcolor = color.white, size = size.tiny)
+
+alertcondition(demandZoneCreated and barstate.isconfirmed, "New demand candidate", "A bullish structure-break demand candidate formed on {{ticker}} {{interval}}; this is a price-action proxy, not verified orders.")
+alertcondition(supplyZoneCreated and barstate.isconfirmed, "New supply candidate", "A bearish structure-break supply candidate formed on {{ticker}} {{interval}}; this is a price-action proxy, not verified orders.")
+alertcondition(localZoneInvalidated and barstate.isconfirmed, "Local candidate invalidated", "A local candidate zone was invalidated on {{ticker}} {{interval}}.")
+alertcondition(newMtfCandidate and barstate.isconfirmed, "New higher-timeframe candidate", "A confirmed H4/H1/M15/M5 candidate zone became available on {{ticker}} {{interval}}.")
+alertcondition(mtfCandidateInvalidated and barstate.isconfirmed, "Higher-timeframe candidate invalidated", "A confirmed higher-timeframe candidate zone was invalidated on {{ticker}} {{interval}}.")
+alertcondition(buySideSweep and barstate.isconfirmed, "Buy-side liquidity sweep proxy", "Price swept and reclaimed a mapped buy-side liquidity reference on {{ticker}} {{interval}}.")
+alertcondition(sellSideSweep and barstate.isconfirmed, "Sell-side liquidity sweep proxy", "Price swept and reclaimed a mapped sell-side liquidity reference on {{ticker}} {{interval}}.")

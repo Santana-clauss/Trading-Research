@@ -1,10 +1,10 @@
 # XAU/USD Supply-and-Demand Research
 
-Research and paper trading only. No live order execution. Candidate zones are price-action hypotheses, not evidence of hidden institutional orders. Market-data snapshots and research reports exist; no strategy-performance results are established.
+Research-first trading project. The H01 MT5 Expert Advisor has live order submission locked by default; strategy performance is not established. Candidate zones are price-action hypotheses, not evidence of hidden institutional orders.
 
 ## Project status
 
-Scaffold, CSV validation, Yahoo/CFTC acquisition and research registers are implemented. Milestone A now adds the Pine v6 indicator source; TradingView compilation/replay remains unverified. No strategy is implemented. Python 3.14.0 and the existing virtual environment are reused.
+Scaffold, CSV validation, Yahoo/CFTC acquisition, research registers, the H01 Python paper runner, and a native MT5 H01 EA are present. The EA compiles in the installed MetaEditor; IC Markets two-year Strategy Tester results and demo execution remain outstanding. TradingView compilation/replay is also unverified. Python 3.14.0 and the existing virtual environment are reused.
 
 ## Gold Market Monitor platform
 
@@ -39,7 +39,8 @@ Dependency versions below are initial compatibility bounds, not a reproducibilit
 - data/processed: later validated outputs; never fabricate missing prices.
 - src: Python data/research utilities and limited Pine source-safety audit.
 - tests: automated tests added alongside each implementation.
-- scripts: later sample generator and command-line helpers.
+- scripts: command-line helpers, exploratory backtests, and the H01 paper research runner described in [docs/h01_paper_research.md](docs/h01_paper_research.md).
+- mt5/Experts: native MetaTrader 5 Expert Advisors; see [docs/mt5_h01_ea.md](docs/mt5_h01_ea.md) for the H01 EA and its guarded backtest workflow.
 - tradingview/indicators: Milestone A indicator; tradingview/strategies reserved for later review.
 - results/reports and results/charts: generated research artifacts.
 - docs: project progress and methodology notes.
@@ -48,17 +49,17 @@ Market data and generated results are excluded from Git by default. Keep indepen
 
 ## Configuration
 
-config.json uses JSON (no comments). Null means unknown or undecided, not zero. All strategy settings are provisional hypotheses and are not executable until the engine is implemented.
+config.json uses JSON (no comments). Null means unknown or undecided, not zero. The frozen H01 rules are implemented in the MT5 EA and a separate Python paper runner; other configuration values remain research settings and are not all consumed by the EA.
 
 Before real CSV analysis, supply source_timezone and confirm whether timestamps label candle opens or closes. Never assume broker server time is UTC. Ask your broker for its historical server-time and daylight-saving policy; comparing current server time with UTC alone cannot establish historical offsets. Output timestamps will use UTC.
 
-Before monetary position sizing, obtain the broker's XAU/USD symbol specification: contract size, tick size, tick value in account currency, minimum and maximum volume, volume step, account currency, spread units, and commission basis. Unknown fields must block exact sizing. Synthetic specifications will later be explicitly labelled and separate.
+The MT5 EA sizes from the terminal's symbol/account metadata via OrderCalcProfit and skips trades if sizing or minimum-volume checks fail. Verify the exact IC Markets XAUUSD contract and account currency; realistic spread, commission and slippage remain necessary for backtesting. The Python paper runner reports R-multiples and does not size broker lots.
 
 Session windows are provisional local-clock definitions, not official market hours. London and New York use daylight-saving-aware IANA zones. Overlaps will receive explicit labels.
 
-Research starts with A (touch), B (close confirmation), and C (close confirmation with H1 alignment), with identical periods, costs, and exit assumptions. Pivot confirmation must be timestamped when known. Confirmation entries are planned for the next bar open; touch orders must already exist before the touched bar. Ambiguous stop/target bars will use stop-first assumptions. These are intended rules, not implemented behavior.
+Research compares A (touch), B (close confirmation), and C (close confirmation with H1 alignment) separately with identical periods and costs. The MT5 EA implements these selectable variants; its Strategy Tester uses the selected tick model, while the Python paper runner uses stop-first assumptions when OHLC bars touch both stop and target. The two engines are not fill-equivalent.
 
-Development/validation/final-test splits are chronological. Final-test execution will require an explicit later action and must remain unused while rules are developed. No parameter search or performance inference has been run.
+Development/validation/final-test splits are chronological. Keep the final holdout untouched until the plan and costs are frozen. No IC Markets Strategy Tester run or performance inference has been completed.
 
 The optional Maven profile is disabled with all firm-specific limits unset. Personal risk controls are not official firm rules; verify current official terms before configuring a profile.
 

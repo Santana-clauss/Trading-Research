@@ -1,0 +1,349 @@
+//@version=6
+indicator("XAU/USD Confirmed Trading Signals", shorttitle = "XAU Signals", overlay = true, max_lines_count = 100, max_labels_count = 100, max_bars_back = 1000)
+
+string gStructure = "01 Structure and setup"
+int pivotLeft = input.int(3, "Confirmed pivot left bars", minval = 1, maxval = 20, group = gStructure)
+int pivotRight = input.int(3, "Pivot confirmation bars", minval = 1, maxval = 20, group = gStructure)
+int setupExpiryBars = input.int(12, "Bars allowed from sweep to signal", minval = 2, maxval = 100, group = gStructure)
+int retestWindowBars = input.int(8, "Bars allowed after structure shift for retest", minval = 1, maxval = 50, group = gStructure)
+float minimumDisplacementAtr = input.float(0.7, "Structure-shift body / prior ATR minimum", minval = 0.1, step = 0.1, group = gStructure)
+float retestToleranceAtr = input.float(0.15, "Retest tolerance / prior ATR", minval = 0.0, step = 0.05, group = gStructure)
+float maximumRetestPenetrationAtr = input.float(0.25, "Maximum retest penetration / prior ATR", minval = 0.0, step = 0.05, group = gStructure)
+float minimumRejectionClose = input.float(0.65, "Rejection close-location threshold", minval = 0.5, maxval = 0.95, step = 0.05, group = gStructure)
+
+string gFilters = "02 Trend, volatility, and session filters"
+int fastEmaLength = input.int(50, "Fast EMA length", minval = 2, maxval = 300, group = gFilters)
+int slowEmaLength = input.int(200, "Slow EMA length", minval = 2, maxval = 500, group = gFilters)
+bool requireEmaAlignment = input.bool(false, "Require chart EMA alignment", group = gFilters)
+string contextTimeframe = input.timeframe("60", "Higher-timeframe context", group = gFilters)
+bool requireHigherTimeframe = input.bool(false, "Require completed higher-timeframe alignment", group = gFilters)
+bool useAdxFilter = input.bool(true, "Block low-trend / choppy conditions", group = gFilters)
+int diLength = input.int(14, "DI length", minval = 2, maxval = 100, group = gFilters)
+int adxSmoothing = input.int(14, "ADX smoothing", minval = 2, maxval = 100, group = gFilters)
+float minimumAdx = input.float(16.0, "Minimum ADX", minval = 1.0, step = 0.5, group = gFilters)
+bool useAtrFilter = input.bool(true, "Require ATR volatility range", group = gFilters)
+int atrLength = input.int(14, "ATR length", minval = 2, maxval = 200, group = gFilters)
+float minimumAtrPercent = input.float(0.02, "Minimum prior ATR / close (%)", minval = 0.0, step = 0.01, group = gFilters)
+float maximumAtrPercent = input.float(1.0, "Maximum prior ATR / close (%)", minval = 0.05, step = 0.05, group = gFilters)
+bool requireRelativeVolume = input.bool(false, "Require relative chart-feed volume", group = gFilters)
+int volumeLength = input.int(20, "Prior volume average length", minval = 2, maxval = 200, group = gFilters)
+float minimumRelativeVolume = input.float(1.2, "Minimum relative volume", minval = 0.1, step = 0.1, group = gFilters)
+string sessionMode = input.string("London + New York", "Allowed trading window", options = ["All day", "London", "New York", "London + New York"], group = gFilters)
+string londonHours = input.session("0800-1700", "London hours", group = gFilters)
+string londonTimezone = input.string("Europe/London", "London timezone", group = gFilters)
+string newYorkHours = input.session("0800-1700", "New York hours", group = gFilters)
+string newYorkTimezone = input.string("America/New_York", "New York timezone", group = gFilters)
+
+string gQuality = "03 Signal quality"
+int minimumQuality = input.int(8, "Minimum confirmation score (8-12)", minval = 8, maxval = 12, group = gQuality)
+
+string gRisk = "04 Hypothetical trade levels and risk"
+float stopBufferAtr = input.float(0.15, "Stop buffer beyond sweep / prior ATR", minval = 0.0, step = 0.05, group = gRisk)
+int minimumStopTicks = input.int(1, "Minimum stop buffer in ticks", minval = 1, maxval = 100, group = gRisk)
+float maximumStopAtr = input.float(4.0, "Reject stops wider than ATR multiple", minval = 0.5, maxval = 20.0, step = 0.25, group = gRisk)
+float targetOneR = input.float(1.0, "Take-profit 1 (R)", minval = 0.25, step = 0.25, group = gRisk)
+float targetTwoR = input.float(1.5, "Take-profit 2 (R)", minval = 0.5, step = 0.25, group = gRisk)
+float accountEquity = input.float(10000.0, "Reference account equity", minval = 1.0, step = 100.0, group = gRisk)
+float riskPercent = input.float(0.5, "Reference risk per trade (%)", minval = 0.01, maxval = 10.0, step = 0.05, group = gRisk)
+int cooldownBars = input.int(8, "Signal cooldown (chart bars)", minval = 0, maxval = 500, group = gRisk)
+int maximumSignalsPerWindow = input.int(3, "Maximum signals per allowed window", minval = 1, maxval = 50, group = gRisk)
+int planLifetimeBars = input.int(96, "Stop extending plan levels after bars", minval = 1, maxval = 2000, group = gRisk)
+int maximumPlans = input.int(5, "Trade plans retained", minval = 1, maxval = 20, group = gRisk)
+
+string gDisplay = "05 Display"
+bool showTradeLevels = input.bool(true, "Show entry, SL, and TP levels", group = gDisplay)
+bool showStatusTable = input.bool(true, "Show setup and signal-cadence table", group = gDisplay)
+string tablePositionInput = input.string("Top Right", "Status table position", options = ["Top Right", "Top Left", "Bottom Right", "Bottom Left"], group = gDisplay)
+
+type TradePlan
+    int direction
+    float entry
+    float stop
+    float targetOne
+    float targetTwo
+    int createdBar
+    bool active = true
+    bool targetOneHit = false
+    bool targetTwoHit = false
+    line entryLine = na
+    line stopLine = na
+    line targetOneLine = na
+    line targetTwoLine = na
+    label details = na
+
+f_delete_plan(TradePlan plan) =>
+    if not na(plan.entryLine)
+        line.delete(plan.entryLine)
+    if not na(plan.stopLine)
+        line.delete(plan.stopLine)
+    if not na(plan.targetOneLine)
+        line.delete(plan.targetOneLine)
+    if not na(plan.targetTwoLine)
+        line.delete(plan.targetTwoLine)
+    if not na(plan.details)
+        label.delete(plan.details)
+
+var float swingHigh = na
+var float swingLow = na
+var bool swingHighBroken = false
+var bool swingLowBroken = false
+var int structureDirection = 0
+
+var int setupDirection = 0
+var int setupStage = 0
+var string setupType = "None"
+var int setupStartBar = na
+var int setupShiftBar = na
+var float setupBreakLevel = na
+var float setupSweepExtreme = na
+var bool setupHasFvg = false
+var bool setupHasVolume = false
+
+var array<TradePlan> plans = array.new<TradePlan>()
+var int lastSignalBar = na
+var int signalCount = 0
+var float totalSignalGapBars = 0.0
+var int signalGapCount = 0
+var int signalsThisWindow = 0
+var int lastQualityScore = na
+var table statusTable = table.new(position.top_right, 2, 7, bgcolor = color.new(color.black, 14), border_width = 1)
+
+float chartSeconds = timeframe.in_seconds()
+bool intradayStandardChart = chart.is_standard and not na(chartSeconds) and chartSeconds < 86400
+if barstate.isfirst and not intradayStandardChart
+    runtime.error("Use standard intraday candles for confirmed signal generation.")
+if barstate.isfirst and targetTwoR <= targetOneR
+    runtime.error("Take-profit 2 R must be greater than take-profit 1 R.")
+if barstate.isfirst and fastEmaLength >= slowEmaLength
+    runtime.error("Fast EMA length must be shorter than slow EMA length.")
+if barstate.isfirst and maximumAtrPercent <= minimumAtrPercent
+    runtime.error("Maximum ATR percentage must be greater than the minimum.")
+
+float priorAtr = ta.atr(atrLength)[1]
+float atrPercent = not na(priorAtr) and not na(close[1]) and close[1] > 0 ? priorAtr / close[1] * 100.0 : na
+float fastEma = ta.ema(close, fastEmaLength)
+float slowEma = ta.ema(close, slowEmaLength)
+bool emaLong = close > fastEma and fastEma > slowEma
+bool emaShort = close < fastEma and fastEma < slowEma
+[plusDi, minusDi, adx] = ta.dmi(diLength, adxSmoothing)
+bool adxPass = not na(adx) and adx >= minimumAdx
+bool atrPass = not na(atrPercent) and atrPercent >= minimumAtrPercent and atrPercent <= maximumAtrPercent
+float priorVolumeAverage = ta.sma(volume[1], volumeLength)
+float relativeVolume = not na(priorVolumeAverage) and priorVolumeAverage > 0 and not na(volume) and volume > 0 ? volume / priorVolumeAverage : na
+bool volumePass = not na(relativeVolume) and relativeVolume >= minimumRelativeVolume
+
+[contextClose, contextFastEma, contextSlowEma] = request.security(syminfo.tickerid, contextTimeframe, [close[1], ta.ema(close, fastEmaLength)[1], ta.ema(close, slowEmaLength)[1]], gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_on)
+bool contextIsHigher = timeframe.in_seconds(contextTimeframe) > chartSeconds
+bool contextLong = contextIsHigher and not na(contextClose) and contextClose > contextFastEma and contextFastEma > contextSlowEma
+bool contextShort = contextIsHigher and not na(contextClose) and contextClose < contextFastEma and contextFastEma < contextSlowEma
+
+bool inLondon = not na(time(timeframe.period, londonHours, londonTimezone))
+bool inNewYork = not na(time(timeframe.period, newYorkHours, newYorkTimezone))
+bool sessionPass = sessionMode == "All day" or (sessionMode == "London" and inLondon) or (sessionMode == "New York" and inNewYork) or (sessionMode == "London + New York" and (inLondon or inNewYork))
+bool newWindow = sessionPass and not sessionPass[1]
+bool newDay = ta.change(time("D")) != 0
+int priorStructureDirection = structureDirection
+
+float pivotHigh = ta.pivothigh(high, pivotLeft, pivotRight)
+float pivotLow = ta.pivotlow(low, pivotLeft, pivotRight)
+bool bullishStructureBreak = not na(swingHigh) and not swingHighBroken and close > swingHigh
+bool bearishStructureBreak = not na(swingLow) and not swingLowBroken and close < swingLow
+float priorAtrSafe = na(priorAtr) ? 0.0 : priorAtr
+float bodyAtr = priorAtrSafe > 0 ? math.abs(close - open) / priorAtrSafe : 0.0
+float relativeClose = high > low ? (close - low) / (high - low) : 0.5
+
+bool bullishSweep = not na(swingLow) and not swingLowBroken and low < swingLow and close > swingLow and not na(swingHigh) and not swingHighBroken and close < swingHigh
+bool bearishSweep = not na(swingHigh) and not swingHighBroken and high > swingHigh and close < swingHigh and not na(swingLow) and not swingLowBroken and close > swingLow
+
+bool buySignal = false
+bool sellSignal = false
+bool stopReached = false
+bool targetOneReached = false
+bool targetTwoReached = false
+
+if barstate.isconfirmed
+    if (sessionMode == "All day" and newDay) or (sessionMode != "All day" and newWindow)
+        signalsThisWindow := 0
+
+    if bullishStructureBreak
+        structureDirection := structureDirection == -1 ? 2 : 1
+        swingHighBroken := true
+    else if bearishStructureBreak
+        structureDirection := structureDirection == 1 ? -2 : -1
+        swingLowBroken := true
+
+    bool setupExpired = setupStage > 0 and (bar_index - setupStartBar > setupExpiryBars or (setupStage == 2 and bar_index - setupShiftBar > retestWindowBars))
+    if setupExpired
+        setupDirection := 0
+        setupStage := 0
+        setupType := "None"
+        setupStartBar := na
+        setupShiftBar := na
+        setupBreakLevel := na
+        setupSweepExtreme := na
+        setupHasFvg := false
+        setupHasVolume := false
+
+    if bullishSweep and bearishSweep
+        setupDirection := 0
+        setupStage := 0
+        setupType := "None"
+    else if bullishSweep or bearishSweep
+        setupDirection := bullishSweep ? 1 : -1
+        setupStage := 1
+        bool priorBullishStructure = priorStructureDirection == 1 or priorStructureDirection == 2
+        bool priorBearishStructure = priorStructureDirection == -1 or priorStructureDirection == -2
+        setupType := bullishSweep ? (priorBearishStructure ? "Reversal" : priorBullishStructure ? "Continuation" : "Structure shift") : (priorBullishStructure ? "Reversal" : priorBearishStructure ? "Continuation" : "Structure shift")
+        setupStartBar := bar_index
+        setupShiftBar := na
+        setupBreakLevel := bullishSweep ? swingHigh : swingLow
+        setupSweepExtreme := bullishSweep ? low : high
+        setupHasFvg := false
+        setupHasVolume := false
+    else if setupStage == 1 and bar_index > setupStartBar
+        bool bullishShift = setupDirection == 1 and close > setupBreakLevel and close > open and bodyAtr >= minimumDisplacementAtr
+        bool bearishShift = setupDirection == -1 and close < setupBreakLevel and close < open and bodyAtr >= minimumDisplacementAtr
+        if bullishShift or bearishShift
+            setupStage := 2
+            setupShiftBar := bar_index
+            setupHasFvg := bullishShift ? low > high[2] : high < low[2]
+            setupHasVolume := volumePass
+    else if setupStage == 2 and bar_index > setupShiftBar
+        float tolerance = priorAtrSafe * retestToleranceAtr
+        float maxPenetration = priorAtrSafe * maximumRetestPenetrationAtr
+        bool bullishRetest = setupDirection == 1 and low <= setupBreakLevel + tolerance and low >= setupBreakLevel - maxPenetration and close > setupBreakLevel and close > open and relativeClose >= minimumRejectionClose
+        bool bearishRetest = setupDirection == -1 and high >= setupBreakLevel - tolerance and high <= setupBreakLevel + maxPenetration and close < setupBreakLevel and close < open and relativeClose <= 1.0 - minimumRejectionClose
+        bool retestConfirmed = bullishRetest or bearishRetest
+        bool emaPass = not requireEmaAlignment or (setupDirection == 1 ? emaLong : emaShort)
+        bool contextPass = not requireHigherTimeframe or (setupDirection == 1 ? contextLong : contextShort)
+        bool marketPass = (not useAdxFilter or adxPass) and (not useAtrFilter or atrPass) and (not requireRelativeVolume or volumePass)
+        bool cooldownPass = na(lastSignalBar) or bar_index - lastSignalBar >= cooldownBars
+        bool windowPass = sessionPass and signalsThisWindow < maximumSignalsPerWindow
+        int qualityScore = 8 + (setupHasFvg ? 1 : 0) + (setupHasVolume ? 1 : 0) + ((emaLong and setupDirection == 1 or emaShort and setupDirection == -1) ? 1 : 0) + ((contextLong and setupDirection == 1 or contextShort and setupDirection == -1) ? 1 : 0)
+        float stopBuffer = math.max(priorAtrSafe * stopBufferAtr, syminfo.mintick * minimumStopTicks)
+        float entryPrice = close
+        float stopPrice = setupDirection == 1 ? setupSweepExtreme - stopBuffer : setupSweepExtreme + stopBuffer
+        float riskDistance = math.abs(entryPrice - stopPrice)
+        bool riskPass = priorAtrSafe > 0 and riskDistance > syminfo.mintick and riskDistance / priorAtrSafe <= maximumStopAtr
+        if retestConfirmed and emaPass and contextPass and marketPass and cooldownPass and windowPass and riskPass and qualityScore >= minimumQuality
+            float targetOnePrice = entryPrice + setupDirection * riskDistance * targetOneR
+            float targetTwoPrice = entryPrice + setupDirection * riskDistance * targetTwoR
+            buySignal := setupDirection == 1
+            sellSignal := setupDirection == -1
+            lastQualityScore := qualityScore
+            if not na(lastSignalBar)
+                totalSignalGapBars += bar_index - lastSignalBar
+                signalGapCount += 1
+            signalCount += 1
+            lastSignalBar := bar_index
+            signalsThisWindow += 1
+            line entryLine = na
+            line stopLine = na
+            line targetOneLine = na
+            line targetTwoLine = na
+            label detailsLabel = na
+            if showTradeLevels
+                entryLine := line.new(bar_index, entryPrice, bar_index + 1, entryPrice, extend = extend.right, color = color.blue, width = 2)
+                stopLine := line.new(bar_index, stopPrice, bar_index + 1, stopPrice, extend = extend.right, color = color.red, width = 2)
+                targetOneLine := line.new(bar_index, targetOnePrice, bar_index + 1, targetOnePrice, extend = extend.right, color = color.green, width = 2)
+                targetTwoLine := line.new(bar_index, targetTwoPrice, bar_index + 1, targetTwoPrice, extend = extend.right, color = color.teal, width = 2)
+                float riskBudget = accountEquity * riskPercent / 100.0
+                string details = (setupDirection == 1 ? "BUY" : "SELL") + " " + setupType + " | score " + str.tostring(qualityScore) + "/12" + "\nEntry " + str.tostring(entryPrice, format.mintick) + " | SL " + str.tostring(stopPrice, format.mintick) + "\nTP1 " + str.tostring(targetOnePrice, format.mintick) + " (" + str.tostring(targetOneR, "#.##") + "R)" + "\nTP2 " + str.tostring(targetTwoPrice, format.mintick) + " (" + str.tostring(targetTwoR, "#.##") + "R)" + "\nReference risk budget " + str.tostring(riskBudget, "#.##")
+                detailsLabel := label.new(bar_index, setupDirection == 1 ? low : high, details, style = setupDirection == 1 ? label.style_label_up : label.style_label_down, color = setupDirection == 1 ? color.green : color.red, textcolor = color.white, size = size.small)
+            TradePlan newPlan = TradePlan.new(setupDirection, entryPrice, stopPrice, targetOnePrice, targetTwoPrice, bar_index, true, false, false, entryLine, stopLine, targetOneLine, targetTwoLine, detailsLabel)
+            array.push(plans, newPlan)
+            if array.size(plans) > maximumPlans
+                TradePlan oldPlan = array.shift(plans)
+                f_delete_plan(oldPlan)
+            setupDirection := 0
+            setupStage := 0
+            setupType := "None"
+            setupStartBar := na
+            setupShiftBar := na
+            setupBreakLevel := na
+            setupSweepExtreme := na
+            setupHasFvg := false
+            setupHasVolume := false
+
+    if not na(pivotHigh)
+        swingHigh := pivotHigh
+        swingHighBroken := false
+    if not na(pivotLow)
+        swingLow := pivotLow
+        swingLowBroken := false
+
+    if array.size(plans) > 0
+        for planIndex = 0 to array.size(plans) - 1
+            TradePlan plan = array.get(plans, planIndex)
+            if plan.active
+                if bar_index > plan.createdBar
+                    bool stopHit = plan.direction == 1 ? low <= plan.stop : high >= plan.stop
+                    bool oneHit = plan.direction == 1 ? high >= plan.targetOne : low <= plan.targetOne
+                    bool twoHit = plan.direction == 1 ? high >= plan.targetTwo : low <= plan.targetTwo
+                    if stopHit
+                        stopReached := true
+                        plan.active := false
+                    else
+                        if oneHit and not plan.targetOneHit
+                            plan.targetOneHit := true
+                            targetOneReached := true
+                        if twoHit and not plan.targetTwoHit
+                            plan.targetTwoHit := true
+                            targetTwoReached := true
+                            plan.active := false
+                if bar_index - plan.createdBar >= planLifetimeBars
+                    plan.active := false
+            if not na(plan.entryLine)
+                line.set_x2(plan.entryLine, plan.active ? bar_index + 1 : bar_index)
+                if not plan.active
+                    line.set_extend(plan.entryLine, extend.none)
+            if not na(plan.stopLine)
+                line.set_x2(plan.stopLine, plan.active ? bar_index + 1 : bar_index)
+                if not plan.active
+                    line.set_extend(plan.stopLine, extend.none)
+            if not na(plan.targetOneLine)
+                line.set_x2(plan.targetOneLine, plan.active ? bar_index + 1 : bar_index)
+                if not plan.active
+                    line.set_extend(plan.targetOneLine, extend.none)
+            if not na(plan.targetTwoLine)
+                line.set_x2(plan.targetTwoLine, plan.active ? bar_index + 1 : bar_index)
+                if not plan.active
+                    line.set_extend(plan.targetTwoLine, extend.none)
+            array.set(plans, planIndex, plan)
+
+plotshape(buySignal, "Confirmed BUY", style = shape.labelup, location = location.belowbar, color = color.green, text = "BUY", textcolor = color.white, size = size.small)
+plotshape(sellSignal, "Confirmed SELL", style = shape.labeldown, location = location.abovebar, color = color.red, text = "SELL", textcolor = color.white, size = size.small)
+
+alertcondition(buySignal, "New BUY signal", "Confirmed XAU/USD BUY setup. See chart for entry, stop, and targets.")
+alertcondition(sellSignal, "New SELL signal", "Confirmed XAU/USD SELL setup. See chart for entry, stop, and targets.")
+alertcondition(stopReached, "Signal stop reached", "A tracked XAU/USD signal plan reached its stop level.")
+alertcondition(targetOneReached, "Signal TP1 reached", "A tracked XAU/USD signal plan reached take-profit 1.")
+alertcondition(targetTwoReached, "Signal TP2 reached", "A tracked XAU/USD signal plan reached take-profit 2.")
+
+string localTrend = emaLong ? "Bullish" : emaShort ? "Bearish" : "Neutral"
+string contextTrend = not contextIsHigher ? "Unavailable (not higher TF)" : contextLong ? "Bullish" : contextShort ? "Bearish" : "Neutral"
+string structureStatus = structureDirection == 2 ? "Bullish CHoCH" : structureDirection == -2 ? "Bearish CHoCH" : structureDirection == 1 ? "Bullish BOS bias" : structureDirection == -1 ? "Bearish BOS bias" : "No confirmed break"
+string setupText = setupStage == 0 ? "Waiting for liquidity sweep" : setupStage == 1 ? setupType + ": " + (setupDirection == 1 ? "sell-side sweep; waiting for bullish shift" : "buy-side sweep; waiting for bearish shift") : setupType + ": " + (setupDirection == 1 ? "bullish shift; waiting for retest" : "bearish shift; waiting for retest")
+string regimeText = na(adx) ? "ADX n/a" : adx < minimumAdx ? "Choppy / weak trend" : "Trend strength available"
+float averageGapMinutes = signalGapCount > 0 ? totalSignalGapBars * chartSeconds / signalGapCount / 60.0 : na
+string cadenceText = na(averageGapMinutes) ? str.tostring(signalCount) + " signals; n/a (<2 for average)" : str.tostring(signalCount) + " signals; " + str.tostring(averageGapMinutes / 60.0, "#.##") + " h average; " + str.tostring(bar_index - lastSignalBar) + " bars since last"
+
+if barstate.islast
+    tablePositionValue = tablePositionInput == "Top Left" ? position.top_left : tablePositionInput == "Bottom Right" ? position.bottom_right : tablePositionInput == "Bottom Left" ? position.bottom_left : position.top_right
+    table.set_position(statusTable, tablePositionValue)
+    table.clear(statusTable, 0, 0, 1, 6)
+    if showStatusTable
+        table.cell(statusTable, 0, 0, "XAU/USD signal status", bgcolor = color.new(color.blue, 55), text_color = color.white)
+        table.cell(statusTable, 1, 0, "Confirmed close only", bgcolor = color.new(color.blue, 55), text_color = color.white)
+        table.cell(statusTable, 0, 1, "Structure / EMA / HTF")
+        table.cell(statusTable, 1, 1, structureStatus + " / " + localTrend + " / " + contextTrend)
+        table.cell(statusTable, 0, 2, "Market regime")
+        table.cell(statusTable, 1, 2, regimeText + " | ADX " + (na(adx) ? "n/a" : str.tostring(adx, "#.0")) + " | ATR% " + (na(atrPercent) ? "n/a" : str.tostring(atrPercent, "#.###")))
+        table.cell(statusTable, 0, 3, "Setup phase")
+        table.cell(statusTable, 1, 3, setupText)
+        table.cell(statusTable, 0, 4, "Allowed window")
+        table.cell(statusTable, 1, 4, sessionPass ? sessionMode + " active" : "Outside selected session")
+        table.cell(statusTable, 0, 5, "Signals this window")
+        table.cell(statusTable, 1, 5, str.tostring(signalsThisWindow) + " / " + str.tostring(maximumSignalsPerWindow) + " | last score " + (na(lastQualityScore) ? "n/a" : str.tostring(lastQualityScore) + "/12"))
+        table.cell(statusTable, 0, 6, "Observed signal cadence")
+        table.cell(statusTable, 1, 6, cadenceText + " (historical average, not a forecast)")

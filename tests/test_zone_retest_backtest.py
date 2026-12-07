@@ -1,6 +1,6 @@
 import pandas as pd
 
-from scripts.backtest_zone_retest import _metrics, _wilder_rma, add_structure
+from scripts.backtest_zone_retest import _metrics, _new_zone, _round_tick, _wilder_rma, add_structure
 
 
 def test_pivots_only_appear_after_right_hand_confirmation():
@@ -45,3 +45,21 @@ def test_wilder_rma_uses_simple_average_seed():
     assert pd.isna(result.iloc[1])
     assert result.iloc[2] == 2.0
     assert result.iloc[3] == 2.0 + (4.0 - 2.0) / 3.0
+
+
+def test_zone_origin_skips_doji_and_tick_rounding_is_directional():
+    bars = pd.DataFrame(
+        {
+            "open": [10.0, 10.0, 11.0],
+            "high": [10.5, 10.4, 12.0],
+            "low": [9.5, 9.0, 10.8],
+            "close": [10.0, 9.5, 11.5],
+        }
+    )
+
+    zone = _new_zone(bars, 2, 1, 2)
+
+    assert zone["top"] == 10.4
+    assert zone["bottom"] == 9.0
+    assert _round_tick(10.3, 0.1, round_down=True) == 10.3
+    assert _round_tick(10.31, 0.1, round_down=False) == 10.4

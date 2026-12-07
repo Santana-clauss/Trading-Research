@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -29,6 +30,12 @@ def _wilder_rma(values: pd.Series, length: int) -> pd.Series:
         previous = (previous * (length - 1) + source[index]) / length
         result[index] = previous
     return pd.Series(result, index=values.index)
+
+
+def _round_tick(price: float, tick_size: float, round_down: bool) -> float:
+    scaled = price / tick_size
+    ticks = math.floor(scaled + 1e-9) if round_down else math.ceil(scaled - 1e-9)
+    return ticks * tick_size
 
 
 def load_bars(path: Path) -> pd.DataFrame:
@@ -159,8 +166,10 @@ def london_ny_session(timestamps: pd.Series) -> np.ndarray:
 def _new_zone(data: pd.DataFrame, index: int, direction: int, lookback: int) -> dict | None:
     start = max(0, index - lookback)
     for base_index in range(index - 1, start - 1, -1):
-        candle_up = data.at[base_index, "close"] > data.at[base_index, "open"]
-        if (direction == 1 and not candle_up) or (direction == -1 and candle_up):
+        candle_open = data.at[base_index, "open"]
+        candle_close = data.at[base_index, "close"]
+        opposing = candle_close < candle_open if direction == 1 else candle_close > candle_open
+        if opposing:
             top = float(data.at[base_index, "high"])
             bottom = float(data.at[base_index, "low"])
             departed = data.at[index, "close"] > top if direction == 1 else data.at[index, "close"] < bottom
@@ -208,6 +217,7 @@ FILTERS = {
     "adx_only": (False, True, False),
     "session_only": (False, False, True),
     "trend_adx": (True, True, False),
+    "adx_london_ny": (False, True, True),
     "trend_adx_london_ny": (True, True, True),
 }
 
@@ -218,6 +228,7 @@ def run_backtest(
     target_r: float,
     *,
     signal_log: list[dict] | None = None,
+    terminal_state: dict | None = None,
     stop_atr: float = 0.15,
     max_hold_bars: int = 32,
     confirmation_bars: int = 2,
@@ -360,12 +371,14 @@ def run_backtest(
                         continue
 
                     reference_entry = close
-                    stop = zone["bottom"] - atr * stop_atr if direction == 1 else zone["top"] + atr * stop_atr
+                    raw_stop = zone["bottom"] - atr * stop_atr if direction == 1 else zone["top"] + atr * stop_atr
+                    stop = _round_tick(raw_stop, tick_size, round_down=direction == 1)
                     risk = direction * (reference_entry - stop)
                     stop_untouched = low > stop if direction == 1 else high < stop
                     if risk <= 2 * slip or not stop_untouched:
                         continue
-                    target = reference_entry + direction * risk * target_r
+                    raw_target = reference_entry + direction * risk * target_r
+                    target = _round_tick(raw_target, tick_size, round_down=direction == 1)
                     zone["signaled"] = True
                     last_signal_index = i
                     pending = {
@@ -387,6 +400,13 @@ def run_backtest(
                         )
                     break
 
+    if terminal_state is not None:
+        terminal_state.update(
+            {
+                "open_position_at_end": position is not None,
+                "pending_entry_at_end": pending is not None,
+            }
+        )
     return trades
 
 
@@ -488,10 +508,21 @@ def run_experiments(data: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, dic
     split_time = data.at[cut, "timestamp"]
     summaries = []
     all_trades = []
+    terminal_states = {}
     for filter_name in FILTERS:
         for target_r in (1.0, 1.5, 2.0):
             signal_log: list[dict] = []
-            trades = pd.DataFrame(run_backtest(data, filter_name, target_r, signal_log=signal_log))
+            final_state: dict = {}
+            trades = pd.DataFrame(
+                run_backtest(
+                    data,
+                    filter_name,
+                    target_r,
+                    signal_log=signal_log,
+                    terminal_state=final_state,
+                )
+            )
+            terminal_states[f"{filter_name}_target_{target_r:g}R"] = final_state
             if not trades.empty:
                 all_trades.append(trades)
             signals = pd.DataFrame(signal_log)
@@ -525,6 +556,7 @@ def run_experiments(data: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, dic
     meta = {
         "input_bars": len(data),
         "data_quality": data.attrs.get("data_quality", {}),
+        "terminal_states": terminal_states,
         "first_bar_utc": data["timestamp"].min().isoformat(),
         "last_bar_utc": data["timestamp"].max().isoformat(),
         "holdout_start_utc": split_time.isoformat(),
@@ -534,7 +566,7 @@ def run_experiments(data: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, dic
         "fill_note": "Close signal, next-bar-open entry, 2 ticks adverse slippage each side; ambiguous stop/target bars resolve to stop.",
         "commission_note": "0.002 percent of reference price per side; replace with actual broker contract/feed costs.",
         "strategy_note": "Causal confirmed 2/2 pivots, 0.7 ATR displacement, last opposing candle zone, first retest rejection, fixed bracket, no HTF lookahead.",
-        "selection_note": "Predeclared filter presets and R targets are descriptive comparisons, not optimized recommendations.",
+        "selection_note": "Fixed filter presets and R targets are descriptive comparisons; selecting a row after review creates multiple-comparison bias.",
     }
     return summary_frame, trade_frame, meta
 
