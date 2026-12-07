@@ -285,6 +285,21 @@ int CountManagedPositions()
    return count;
   }
 
+int CountManagedOrders()
+  {
+   int count = 0;
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+     {
+      ulong ticket = OrderGetTicket(i);
+      if(ticket == 0)
+         continue;
+      if(OrderGetString(ORDER_SYMBOL) == _Symbol &&
+         (ulong)OrderGetInteger(ORDER_MAGIC) == InpMagic)
+         count++;
+     }
+   return count;
+  }
+
 bool FindManagedOrder(ulong &ticket)
   {
    for(int i = OrdersTotal() - 1; i >= 0; i--)
@@ -419,14 +434,20 @@ void RecoverTicketState(const ulong tk, const double open, const double sl,
    string pk = g_state_prefix + StringFormat("%I64u_P", tk);
    risk = (GlobalVariableCheck(rk) ? GlobalVariableGet(rk) : 0.0);
    peak = (GlobalVariableCheck(pk) ? GlobalVariableGet(pk) : 0.0);
+   bool initialized = false;
    if(risk <= 0.0)
      {
       double sl_dist = (sl > 0.0 ? MathAbs(open - sl) : 0.0);
       risk = (sl_dist > SymbolInfoDouble(_Symbol, SYMBOL_POINT) * 5 ? sl_dist : atr * InpStopATR);
+      initialized = true;
      }
    if(peak <= 0.0)
+     {
       peak = open;
-   SaveTicketState(tk, risk, peak);
+      initialized = true;
+     }
+   if(initialized && risk > 0.0)
+      SaveTicketState(tk, risk, peak);
   }
 
 void PruneStaleTicketState()
@@ -1078,9 +1099,9 @@ void TryLegacyMarketEntry(const datetime sig_bar_t, const double atr, const doub
                           const double ema_f, const double ema_s, const double ema_200,
                           const double rsi, const double c1)
   {
-   if(CountManagedPositions() >= g_effective_max_positions)
+   if(CountManagedPositions() + CountManagedOrders() >= g_effective_max_positions)
      {
-      g_reason = StringFormat("position cap reached (%d)", g_effective_max_positions);
+      g_reason = StringFormat("position/order cap reached (%d)", g_effective_max_positions);
       return;
      }
 
@@ -1187,9 +1208,12 @@ void ManagePosition(const ulong tk, const bool on_bar_close)
    double ask   = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
    double point = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
    double cur_q = (is_long ? bid : ask);
-   if(is_long) peak = MathMax(peak, cur_q);
-   else        peak = MathMin(peak, cur_q);
-   SaveTicketState(tk, risk, peak);
+   bool new_peak = (is_long ? cur_q > peak : cur_q < peak);
+   if(new_peak)
+     {
+      peak = cur_q;
+      SaveTicketState(tk, risk, peak);
+     }
 
    // Optional Breakeven (Off by default per stress tests!)
    if(InpBreakEvenR > 0.0 && risk > 0.0)
@@ -1499,8 +1523,6 @@ void OnTick()
          g_bars_since_sig = 0;
         }
      }
-   PruneStaleTicketState();
-
    datetime bt = iTime(_Symbol, InpTF, 0);
    if(bt == 0 || bt == g_last_bar)
       return;
