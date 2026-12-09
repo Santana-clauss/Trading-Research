@@ -1,6 +1,6 @@
 //+------------------------------------------------------------------+
 //|                                   XAUUSD_VWAP_EMA_Regime_EA.mq5  |
-//|  Optimized Gold EA (XAUUSD) - Swing-Origin Limit + Regime  v3.10 |
+//|  Optimized Gold EA (XAUUSD) - Swing-Origin Limit + Regime  v3.11 |
 //|                                                                  |
 //|  Zero-Lookahead Resting Limit Research (4,502 Real GC=F M15 Bars,|
 //|  0.08R round-trip cost, chronological 60% Dev / 40% OOS):        |
@@ -16,8 +16,8 @@
 //|  Strategy Tester (real ticks, 1-2+ years) before real trading.   |
 //+------------------------------------------------------------------+
 #property strict
-#property version   "3.10"
-#property description "XAUUSD Optimized EA v3.10: Non-Cancelling Swing-Origin Limit + EMA20/50 + ATR Regime + Even Fixed-R TP."
+#property version   "3.11"
+#property description "XAUUSD EA v3.11: Up to two positions with a combined risk cap and fixed-R TP."
 
 #include <Trade/Trade.mqh>
 
@@ -94,13 +94,14 @@ input string InpPeerSymbol          = "AUTO";      // Peer Symbol ("AUTO" resolv
 
 input group "07. Risk & Even TP Management"
 input ENUM_EXIT_MODE InpExitMode    = EXIT_EVEN_FIXED_TP; // Exit Mode (Even Fixed TP Recommended)
-input double InpRiskPercent         = 0.50;        // Risk per Trade (% Equity)
+input double InpRiskPercent         = 0.50;        // This EA's Combined Open Risk Limit (% Equity)
 input double InpStopATR             = 1.50;        // Stop Distance (x ATR, for Non-Zone Modes)
 input double InpTakeProfitR         = 1.50;        // Even Target Multiple in R (1.5 for EMA, 2.0 for Session)
 input double InpBreakEvenR          = 0.00;        // Breakeven Trigger in R (0=Off Recommended; avoids choking TP)
 input int    InpBreakEvenOffsetPts  = 5;           // BE Lock Offset (Points, if BE > 0)
 input double InpTrailATR            = 2.00;        // Chandelier Trail (x ATR, if Chandelier Mode)
 input int    InpMaxHoldBars         = 48;          // Time Exit After N Bars (0=Off)
+input int    InpMaxConcurrentPositions = 2;        // Max Open Positions + Pending Entries for this EA
 input int    InpMaxTradesPerDay     = 5;           // Max Filled Entries per Broker Day (0=Unlimited)
 input double InpDailyLossPct        = 2.00;        // Daily Loss Limit (% Start Balance)
 
@@ -126,6 +127,13 @@ struct SDZone
    bool     used;
   };
 
+struct PositionState
+  {
+   ulong  ticket;
+   double risk;
+   double peak;
+  };
+
 //+------------------------------------------------------------------+
 //| Globals                                                          |
 //+------------------------------------------------------------------+
@@ -144,12 +152,10 @@ datetime g_last_bar       = 0;
 int      g_bars_since_sig = 999;
 ulong    g_active_lim_tk  = 0;
 long     g_active_lim_zid = 0;
-double   g_peak           = 0.0;
-double   g_risk           = 0.0;
-ulong    g_tracked_tk     = 0;
 string   g_reason         = "starting";
 
 SDZone   g_zones[MAX_SD_ZONES];
+PositionState g_position_states[];
 long     g_next_zone_id   = 1;
 double   g_last_piv_hi    = 0.0;
 double   g_last_piv_lo    = 0.0;
@@ -275,6 +281,36 @@ bool FindPosition(ulong &ticket)
    return false;
   }
 
+int ManagedPositionCount()
+  {
+   int count = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || !PositionSelectByTicket(t))
+         continue;
+      if(PositionGetString(POSITION_SYMBOL) == _Symbol &&
+         (ulong)PositionGetInteger(POSITION_MAGIC) == InpMagic)
+         count++;
+     }
+   return count;
+  }
+
+int ManagedExposureCount()
+  {
+   int count = ManagedPositionCount();
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+     {
+      ulong t = OrderGetTicket(i);
+      if(t == 0)
+         continue;
+      if(OrderGetString(ORDER_SYMBOL) == _Symbol &&
+         (ulong)OrderGetInteger(ORDER_MAGIC) == InpMagic)
+         count++;
+     }
+   return count;
+  }
+
 bool FindManagedOrder(ulong &ticket)
   {
    for(int i = OrdersTotal() - 1; i >= 0; i--)
@@ -364,38 +400,76 @@ long ParseZoneIdFromComment(const string cmt)
 //+------------------------------------------------------------------+
 //| Persistent Risk & Peak State Across Restarts                     |
 //+------------------------------------------------------------------+
+int FindPositionState(const ulong tk)
+  {
+   for(int i = 0; i < ArraySize(g_position_states); i++)
+      if(g_position_states[i].ticket == tk)
+         return i;
+   return -1;
+  }
+
 void SaveTicketState(const ulong tk, const double risk, const double peak)
   {
-   if(MQLInfoInteger(MQL_TESTER)) return;
-   GlobalVariableSet(StringFormat("XAU_VWAP_RISK_%I64u_%I64u", InpMagic, tk), risk);
-   GlobalVariableSet(StringFormat("XAU_VWAP_PEAK_%I64u_%I64u", InpMagic, tk), peak);
+   int idx = FindPositionState(tk);
+   if(idx < 0)
+     {
+      idx = ArraySize(g_position_states);
+      ArrayResize(g_position_states, idx + 1);
+      g_position_states[idx].ticket = tk;
+     }
+   g_position_states[idx].risk = risk;
+   g_position_states[idx].peak = peak;
+   if(!MQLInfoInteger(MQL_TESTER))
+     {
+      GlobalVariableSet(StringFormat("XAU_VWAP_RISK_%I64u_%I64u", InpMagic, tk), risk);
+      GlobalVariableSet(StringFormat("XAU_VWAP_PEAK_%I64u_%I64u", InpMagic, tk), peak);
+     }
   }
 
 void ClearStaleTicketState(const ulong tk)
   {
-   if(tk == 0 || MQLInfoInteger(MQL_TESTER)) return;
-   GlobalVariableDel(StringFormat("XAU_VWAP_RISK_%I64u_%I64u", InpMagic, tk));
-   GlobalVariableDel(StringFormat("XAU_VWAP_PEAK_%I64u_%I64u", InpMagic, tk));
+   int idx = FindPositionState(tk);
+   if(idx >= 0)
+     {
+      for(int i = idx; i < ArraySize(g_position_states) - 1; i++)
+         g_position_states[i] = g_position_states[i + 1];
+      ArrayResize(g_position_states, ArraySize(g_position_states) - 1);
+     }
+   if(tk != 0 && !MQLInfoInteger(MQL_TESTER))
+     {
+      GlobalVariableDel(StringFormat("XAU_VWAP_RISK_%I64u_%I64u", InpMagic, tk));
+      GlobalVariableDel(StringFormat("XAU_VWAP_PEAK_%I64u_%I64u", InpMagic, tk));
+     }
   }
 
-void RecoverTicketState(const ulong tk, const bool is_long, const double open,
-                        const double sl, const datetime ot, const double atr)
+void LoadTicketState(const ulong tk, const double open, const double sl,
+                     const double atr, double &risk, double &peak)
   {
-   g_tracked_tk = tk;
+   int idx = FindPositionState(tk);
+   if(idx >= 0)
+     {
+      risk = g_position_states[idx].risk;
+      peak = g_position_states[idx].peak;
+      return;
+     }
+
+   risk = 0.0;
+   peak = open;
    if(!MQLInfoInteger(MQL_TESTER))
      {
       string rk = StringFormat("XAU_VWAP_RISK_%I64u_%I64u", InpMagic, tk);
       string pk = StringFormat("XAU_VWAP_PEAK_%I64u_%I64u", InpMagic, tk);
-      if(GlobalVariableCheck(rk)) g_risk = GlobalVariableGet(rk);
-      if(GlobalVariableCheck(pk)) g_peak = GlobalVariableGet(pk);
+      if(GlobalVariableCheck(rk)) risk = GlobalVariableGet(rk);
+      if(GlobalVariableCheck(pk)) peak = GlobalVariableGet(pk);
      }
-   if(g_risk <= 0.0)
+   if(risk <= 0.0)
      {
       double sl_dist = (sl > 0.0 ? MathAbs(open - sl) : 0.0);
-      g_risk = (sl_dist > SymbolInfoDouble(_Symbol, SYMBOL_POINT) * 5 ? sl_dist : atr * InpStopATR);
+      risk = (sl_dist > SymbolInfoDouble(_Symbol, SYMBOL_POINT) * 5 ? sl_dist : atr * InpStopATR);
      }
-   if(g_peak <= 0.0)
-      g_peak = open;
+   if(peak <= 0.0)
+      peak = open;
+   SaveTicketState(tk, risk, peak);
   }
 
 //+------------------------------------------------------------------+
@@ -661,7 +735,54 @@ void StepZonesOnClosedBar(const double prior_atr)
 //+------------------------------------------------------------------+
 double ComputeVolume(const ENUM_ORDER_TYPE type, const double entry, const double sl)
   {
-   double risk_money = AccountInfoDouble(ACCOUNT_EQUITY) * InpRiskPercent / 100.0;
+   double managed_risk = 0.0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || !PositionSelectByTicket(t))
+         continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol ||
+         (ulong)PositionGetInteger(POSITION_MAGIC) != InpMagic)
+         continue;
+
+      double pos_sl = PositionGetDouble(POSITION_SL);
+      if(pos_sl <= 0.0)
+         return 0.0;
+      ENUM_ORDER_TYPE pos_type = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY
+                                  ? ORDER_TYPE_BUY : ORDER_TYPE_SELL);
+      double pos_loss = 0.0;
+      if(!OrderCalcProfit(pos_type, _Symbol, PositionGetDouble(POSITION_VOLUME),
+                          PositionGetDouble(POSITION_PRICE_OPEN), pos_sl, pos_loss))
+         return 0.0;
+      managed_risk += MathMax(0.0, -pos_loss);
+     }
+
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+     {
+      ulong t = OrderGetTicket(i);
+      if(t == 0)
+         continue;
+      if(OrderGetString(ORDER_SYMBOL) != _Symbol ||
+         (ulong)OrderGetInteger(ORDER_MAGIC) != InpMagic)
+         continue;
+
+      double order_sl = OrderGetDouble(ORDER_SL);
+      if(order_sl <= 0.0)
+         return 0.0;
+      ENUM_ORDER_TYPE order_type = (ENUM_ORDER_TYPE)OrderGetInteger(ORDER_TYPE);
+      ENUM_ORDER_TYPE calc_type = (order_type == ORDER_TYPE_BUY_LIMIT ||
+                                   order_type == ORDER_TYPE_BUY_STOP ||
+                                   order_type == ORDER_TYPE_BUY_STOP_LIMIT
+                                   ? ORDER_TYPE_BUY : ORDER_TYPE_SELL);
+      double order_loss = 0.0;
+      if(!OrderCalcProfit(calc_type, _Symbol, OrderGetDouble(ORDER_VOLUME_CURRENT),
+                          OrderGetDouble(ORDER_PRICE_OPEN), order_sl, order_loss))
+         return 0.0;
+      managed_risk += MathMax(0.0, -order_loss);
+     }
+
+   double risk_limit = AccountInfoDouble(ACCOUNT_EQUITY) * InpRiskPercent / 100.0;
+   double risk_money = risk_limit - managed_risk;
    double loss1 = 0.0;
    if(risk_money <= 0.0 || !OrderCalcProfit(type, _Symbol, 1.0, entry, sl, loss1))
       return 0.0;
@@ -897,6 +1018,12 @@ void SyncOriginLimitEntry(const datetime sig_bar_t, const double atr, const doub
       CancelManagedOrders("replacing with fresher BOS zone");
      }
 
+   if(ManagedExposureCount() >= InpMaxConcurrentPositions)
+     {
+      g_reason = StringFormat("position/pending limit reached (%d)", InpMaxConcurrentPositions);
+      return;
+     }
+
    string block;
    if(!CanTradeNow(block))
      {
@@ -931,7 +1058,7 @@ void SyncOriginLimitEntry(const datetime sig_bar_t, const double atr, const doub
    double vol = ComputeVolume(ot, entry, sl);
    if(vol <= 0.0)
      {
-      g_reason = "calculated volume < broker minimum";
+      g_reason = "combined risk cap reached or volume < broker minimum";
       return;
      }
 
@@ -1009,6 +1136,8 @@ void TryLegacyMarketEntry(const datetime sig_bar_t, const double atr, const doub
    string block, dblock;
    if(!CanTradeNow(block)) { g_reason = block; return; }
    if(DailyBlocked(dblock)) { g_reason = dblock; return; }
+   if(ManagedExposureCount() >= InpMaxConcurrentPositions)
+     { g_reason = StringFormat("position/pending limit reached (%d)", InpMaxConcurrentPositions); return; }
    if((ask - bid) / point > InpMaxSpreadPoints) { g_reason = "spread too wide"; return; }
    if(!PeerAgrees(long_sig)) { g_reason = "peer disagrees"; return; }
 
@@ -1023,8 +1152,10 @@ void TryLegacyMarketEntry(const datetime sig_bar_t, const double atr, const doub
      {
       bool ok = long_sig ? g_trade.Buy(vol, _Symbol, 0.0, sl, tp, tag)
                          : g_trade.Sell(vol, _Symbol, 0.0, sl, tp, tag);
-      if(ok) { g_peak = entry; g_risk = risk; g_bars_since_sig = 0; g_reason = "OPENED " + tag; }
+      if(ok) { g_bars_since_sig = 0; g_reason = "OPENED " + tag; }
      }
+   else
+      g_reason = "combined risk cap reached, volume < broker minimum, or stops invalid";
   }
 
 //+------------------------------------------------------------------+
@@ -1039,33 +1170,37 @@ void ManagePosition(const ulong tk, const bool on_bar_close)
    double sl      = PositionGetDouble(POSITION_SL);
    double tp      = PositionGetDouble(POSITION_TP);
    datetime ot    = (datetime)PositionGetInteger(POSITION_TIME);
+   long zone_id   = ParseZoneIdFromComment(PositionGetString(POSITION_COMMENT));
 
    double atr = Buf(g_h_atr, 1);
-   if(g_tracked_tk != tk || g_risk <= 0.0)
-      RecoverTicketState(tk, is_long, open, sl, ot, atr);
+   double risk = 0.0;
+   double peak = open;
+   LoadTicketState(tk, open, sl, atr, risk, peak);
 
-   if(g_active_lim_zid != 0)
+   if(zone_id != 0)
      {
-      MarkZoneUsedById(g_active_lim_zid);
-      g_active_lim_zid = 0;
-      g_active_lim_tk  = 0;
+      MarkZoneUsedById(zone_id);
+      if(g_active_lim_zid == zone_id)
+        {
+         g_active_lim_zid = 0;
+         g_active_lim_tk  = 0;
+        }
      }
-   g_bars_since_sig = 0;
 
    double bid   = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    double ask   = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
    double point = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
    double cur_q = (is_long ? bid : ask);
-   if(is_long) g_peak = MathMax(g_peak, cur_q);
-   else        g_peak = MathMin(g_peak, cur_q);
-   SaveTicketState(tk, g_risk, g_peak);
+   if(is_long) peak = MathMax(peak, cur_q);
+   else        peak = MathMin(peak, cur_q);
+   SaveTicketState(tk, risk, peak);
 
    // Optional Breakeven (Off by default per stress tests!)
-   if(InpBreakEvenR > 0.0 && g_risk > 0.0)
+   if(InpBreakEvenR > 0.0 && risk > 0.0)
      {
       double min_d = (double)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) * point;
-      double trig  = is_long ? (open + InpBreakEvenR * g_risk) : (open - InpBreakEvenR * g_risk);
-      bool   hit   = is_long ? (g_peak >= trig) : (g_peak <= trig);
+      double trig  = is_long ? (open + InpBreakEvenR * risk) : (open - InpBreakEvenR * risk);
+      bool   hit   = is_long ? (peak >= trig) : (peak <= trig);
       double be_sl = NormalizePrice(is_long ? open + InpBreakEvenOffsetPts * point
                                             : open - InpBreakEvenOffsetPts * point);
       bool already = is_long ? (sl >= be_sl - point) : (sl > 0.0 && sl <= be_sl + point);
@@ -1097,10 +1232,41 @@ void ManagePosition(const ulong tk, const bool on_bar_close)
    if(InpExitMode == EXIT_ATR_CHANDELIER && InpTrailATR > 0.0 && atr > 0.0)
      {
       double min_d = (double)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) * point;
-      double cand = NormalizePrice(is_long ? g_peak - InpTrailATR * atr : g_peak + InpTrailATR * atr);
+      double cand = NormalizePrice(is_long ? peak - InpTrailATR * atr : peak + InpTrailATR * atr);
       bool tighter = is_long ? (cand > sl + point) : (cand < sl - point);
       if(tighter && StopValid(is_long, cand, bid, ask, min_d))
          g_trade.PositionModify(tk, cand, tp);
+     }
+  }
+
+void ManageManagedPositions(const bool on_bar_close)
+  {
+   ulong tickets[];
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong t = PositionGetTicket(i);
+      if(t == 0 || !PositionSelectByTicket(t))
+         continue;
+      if(PositionGetString(POSITION_SYMBOL) == _Symbol &&
+         (ulong)PositionGetInteger(POSITION_MAGIC) == InpMagic)
+        {
+         int n = ArraySize(tickets);
+         ArrayResize(tickets, n + 1);
+         tickets[n] = t;
+        }
+     }
+
+   for(int i = 0; i < ArraySize(tickets); i++)
+      ManagePosition(tickets[i], on_bar_close);
+  }
+
+void PruneClosedPositionStates()
+  {
+   for(int i = ArraySize(g_position_states) - 1; i >= 0; i--)
+     {
+      ulong tk = g_position_states[i].ticket;
+      if(!PositionSelectByTicket(tk))
+         ClearStaleTicketState(tk);
      }
   }
 
@@ -1134,14 +1300,15 @@ void Dashboard()
    for(int i = 0; i < MAX_SD_ZONES; i++) if(g_zones[i].active && !g_zones[i].used) active_z++;
 
    string s = StringFormat(
-      "XAUUSD Optimized Origin Limit EA v3.10 (%s %s)\n"
+      "XAUUSD Optimized Origin Limit EA v3.11 (%s %s)\n"
       "Mode: %s | Exit: %s (TP=%.2fR, BE=%.2fR)\n"
-      "Orders: %s %s | Today: %d trades (%.2f)\n"
+      "Orders: %s %s | Exposure: %d/%d | Today: %d trades (%.2f)\n"
       "State: %s | Active Zones: %d | EMA20/50/200: %.1f/%.1f/%.1f\n"
       "Status: %s",
       _Symbol, EnumToString(InpTF),
       EnumToString(InpStrategyMode), EnumToString(InpExitMode), EffectiveTakeProfitR(), InpBreakEvenR,
-      (can ? "ENABLED" : "DISABLED"), (can ? "" : "(" + block + ")"), n, net,
+      (can ? "ENABLED" : "DISABLED"), (can ? "" : "(" + block + ")"),
+      ManagedExposureCount(), InpMaxConcurrentPositions, n, net,
       (has_pos ? "IN POSITION" : (has_ord ? "LIMIT PENDING" : "SCANNING")),
       active_z, Buf(g_h_ema_f, 1), Buf(g_h_ema_s, 1), Buf(g_h_ema_200, 1), g_reason);
    Comment(s);
@@ -1166,9 +1333,18 @@ int OnInit()
   {
    if(InpEmaFast >= InpEmaSlow || InpEmaSlow >= InpEmaMacro ||
       InpAtrPeriod < 2 || InpAtrBaseline < InpAtrPeriod ||
-      InpRiskPercent <= 0.0 || InpMinATRRatio >= InpMaxATRRatio)
+      InpRiskPercent <= 0.0 || InpMaxConcurrentPositions < 1 ||
+      InpMinATRRatio >= InpMaxATRRatio)
      {
       Print("Invalid EA parameters.");
+      return INIT_PARAMETERS_INCORRECT;
+     }
+
+   if(InpMaxConcurrentPositions > 1 &&
+      AccountInfoInteger(ACCOUNT_MARGIN_MODE) != ACCOUNT_MARGIN_MODE_RETAIL_HEDGING)
+     {
+      Print("Multiple concurrent positions require an MT5 hedging account. ",
+            "Set InpMaxConcurrentPositions=1 on netting accounts.");
       return INIT_PARAMETERS_INCORRECT;
      }
 
@@ -1210,7 +1386,7 @@ int OnInit()
    Dashboard();
    if(InpExitMode == EXIT_EVEN_FIXED_TP && InpTakeProfitR <= 0.0)
       Print("WARNING: InpTakeProfitR=0.0 detected (likely cached Tester input) with EXIT_EVEN_FIXED_TP; enforcing 1.50R fallback. Click Defaults in MT5 Tester Inputs to reset.");
-   PrintFormat("XAUUSD EA v3.10 initialized on %s %s | Mode=%s | TP=%.2fR | BE=%.2fR",
+   PrintFormat("XAUUSD EA v3.11 initialized on %s %s | Mode=%s | TP=%.2fR | BE=%.2fR",
                _Symbol, EnumToString(InpTF), EnumToString(InpStrategyMode), EffectiveTakeProfitR(), InpBreakEvenR);
    return INIT_SUCCEEDED;
   }
@@ -1241,13 +1417,9 @@ void OnTick()
       return;
      }
 
-   ulong tk = 0;
-   bool has_pos = FindPosition(tk);
-   if(has_pos)
-     {
-      ManagePosition(tk, false);
-     }
-   else if(g_active_lim_zid != 0)
+   ManageManagedPositions(false);
+   PruneClosedPositionStates();
+   if(g_active_lim_zid != 0)
      {
       ulong otk = 0;
       if(!FindManagedOrder(otk))
@@ -1269,32 +1441,17 @@ void OnTick()
    double atr_b = Buf(g_h_atr_base, 1);
    StepZonesOnClosedBar(Buf(g_h_atr, 2));
 
-   if(has_pos)
-     {
-      ulong otk = 0;
-      if(FindManagedOrder(otk)) CancelManagedOrders("position already open");
-      ManagePosition(tk, true);
-     }
-   else
-     {
-      if(g_tracked_tk != 0)
-        {
-         ClearStaleTicketState(g_tracked_tk);
-         g_tracked_tk = 0;
-        }
-      g_peak = 0.0;
-      g_risk = 0.0;
-      datetime sig_t = iTime(_Symbol, InpTF, 1);
-      double ema_f   = Buf(g_h_ema_f, 1);
-      double ema_s   = Buf(g_h_ema_s, 1);
-      double ema_200 = Buf(g_h_ema_200, 1);
-      double c1      = iClose(_Symbol, InpTF, 1);
+   ManageManagedPositions(true);
+   datetime sig_t = iTime(_Symbol, InpTF, 1);
+   double ema_f   = Buf(g_h_ema_f, 1);
+   double ema_s   = Buf(g_h_ema_s, 1);
+   double ema_200 = Buf(g_h_ema_200, 1);
+   double c1      = iClose(_Symbol, InpTF, 1);
 
-      if(InpStrategyMode == STRAT_SWING_ORIGIN_LIMIT || InpStrategyMode == STRAT_SESSION_ORIGIN_LIM)
-         SyncOriginLimitEntry(sig_t, atr, atr_b, ema_f, ema_s, ema_200, c1);
-      else
-         TryLegacyMarketEntry(sig_t, atr, atr_b, ema_f, ema_s, ema_200, Buf(g_h_rsi, 1), c1);
-     }
+   if(InpStrategyMode == STRAT_SWING_ORIGIN_LIMIT || InpStrategyMode == STRAT_SESSION_ORIGIN_LIM)
+      SyncOriginLimitEntry(sig_t, atr, atr_b, ema_f, ema_s, ema_200, c1);
+   else
+      TryLegacyMarketEntry(sig_t, atr, atr_b, ema_f, ema_s, ema_200, Buf(g_h_rsi, 1), c1);
 
    LogHeartbeat();
    Dashboard();
