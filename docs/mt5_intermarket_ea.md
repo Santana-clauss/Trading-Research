@@ -20,7 +20,10 @@
 4. **Causal Lead-Lag Matching & Next-Bar Open Entry**:
    - Enforces `InpMinLeadLagMinutes` (default `1` minute to exclude simultaneous macro spikes) through `InpMaxLeadLagMinutes` (default `30` minutes).
    - Executes `ENTRY_NEXT_OPEN` at the opening tick immediately following the confirmed closed bar, with `OrderCalcProfit` % equity risk sizing, `SYMBOL_TRADE_STOPS_LEVEL` validation, `InpMinStopATR` cushion, daily realized loss limit, and optional CSV export (`MQL5/Files/intermarket_events_<symbol>.csv`).
-5. **Safe Demo / Live Guards**:
+5. **Same-Side Re-entry After a Full Close**:
+   - `InpReopenAfterClose = true` reopens a fully closed managed position in the same direction and volume, including closures from SL, TP, time exit, or manual close. Partial closes do not trigger a re-entry.
+   - The replacement SL/TP keep the original price distances from the new entry. Re-entry still obeys the EA's risk-per-trade, daily loss, max-trades, max-open-positions, spread, session, rollover, and broker stop-distance guards. Rejected re-entries are reported in the Journal.
+6. **Safe Demo / Live Guards**:
    - Strategy Tester executes trades automatically.
    - On live/demo charts, `InpAllowDemoTrading = false` and `InpAllowLiveTrading = false` by default; the EA stays attached in **Safe Monitor Only** mode (chart lines, dashboard, alerts, and Journal logs active) until you explicitly set `InpAllowDemoTrading = true` (Demo) or `InpAllowLiveTrading = true` + `InpLiveConfirmation = "INTERMARKET LIVE"` (Live).
 

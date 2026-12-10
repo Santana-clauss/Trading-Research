@@ -160,6 +160,7 @@ input double InpRiskPercent         = 0.50;                    // Risk Per Trade
 input double InpDailyLossLimitPct   = 2.00;                    // Daily Realized Loss Cutoff (% Start Balance)
 input int    InpMaxTradesPerDay     = 5;                       // Max Trades Per Broker Day (0=Unlimited)
 input int    InpMaxOpenPositions    = 1;                       // Max Concurrent Open Positions
+input bool   InpReopenAfterClose    = true;                    // Reopen fully closed managed trades in the same direction and size
 input double InpMaxSpreadATR        = 1.20;                    // Max Allowed Spread (x Follower ATR, 0=Off)
 input bool   InpTradeOnlyInSessions = false;                   // Restrict Entries to Active Enabled Sessions
 input int    InpRolloverBlockStartH = 23;                      // Rollover Blackout Start Hour (-1=Off)
@@ -263,6 +264,15 @@ struct DetectedEvent
    datetime        event_time;
   };
 
+struct ReentryRequest
+  {
+   long   position_id;
+   int    direction;
+   double volume;
+   double stop_distance;
+   double target_distance;
+  };
+
 //+------------------------------------------------------------------+
 //| Global State                                                     |
 //+------------------------------------------------------------------+
@@ -280,6 +290,7 @@ ulong    g_pending_limit_ticket = 0;
 int      g_limit_age_bars       = 0;
 int      g_csv_handle           = INVALID_HANDLE;
 string   g_csv_filename         = "";
+ulong    g_pending_close_deals[];
 
 //+------------------------------------------------------------------+
 //| Helper Functions: Instrument Family & Symbol Resolution          |
@@ -1575,6 +1586,263 @@ bool ExecuteLimitEntry(const int dir, const double limit_price, const double sto
    return true;
   }
 
+void QueueClosedDeal(const ulong deal_ticket)
+  {
+   for(int i = 0; i < ArraySize(g_pending_close_deals); i++)
+      if(g_pending_close_deals[i] == deal_ticket)
+         return;
+
+   int size = ArraySize(g_pending_close_deals);
+   if(ArrayResize(g_pending_close_deals, size + 1) != size + 1)
+     {
+      PrintFormat("Could not queue closed deal %I64u for re-entry.", deal_ticket);
+      return;
+     }
+   g_pending_close_deals[size] = deal_ticket;
+  }
+
+bool BuildReentryRequest(const ulong close_deal, ReentryRequest &request,
+                         bool &fully_closed)
+  {
+   fully_closed = false;
+   if(!HistoryDealSelect(close_deal))
+     {
+      PrintFormat("Re-entry skipped: close deal %I64u is unavailable in history.", close_deal);
+      return false;
+     }
+
+   long position_id = HistoryDealGetInteger(close_deal, DEAL_POSITION_ID);
+   if(position_id <= 0 || !HistorySelectByPosition((ulong)position_id))
+     {
+      PrintFormat("Re-entry skipped: position history unavailable for close deal %I64u.",
+                  close_deal);
+      return false;
+     }
+
+   double opened_volume = 0.0;
+   double exited_volume = 0.0;
+   double close_volume = 0.0;
+   double first_entry_price = 0.0;
+   double first_entry_sl = 0.0;
+   double first_entry_tp = 0.0;
+   int direction = 0;
+   bool found_entry = false;
+   bool found_close = false;
+
+   for(int i = 0; i < HistoryDealsTotal(); i++)
+     {
+      ulong ticket = HistoryDealGetTicket(i);
+      if(ticket == 0)
+         continue;
+
+      long entry = HistoryDealGetInteger(ticket, DEAL_ENTRY);
+      if(entry == DEAL_ENTRY_IN &&
+         HistoryDealGetString(ticket, DEAL_SYMBOL) == _Symbol &&
+         (ulong)HistoryDealGetInteger(ticket, DEAL_MAGIC) == InpMagicNumber)
+        {
+         double volume = HistoryDealGetDouble(ticket, DEAL_VOLUME);
+         long deal_type = HistoryDealGetInteger(ticket, DEAL_TYPE);
+         if(volume <= 0.0 ||
+            (deal_type != DEAL_TYPE_BUY && deal_type != DEAL_TYPE_SELL))
+            continue;
+
+         if(!found_entry)
+           {
+            ulong entry_order = (ulong)HistoryDealGetInteger(ticket, DEAL_ORDER);
+            if(entry_order == 0 || !HistoryOrderSelect(entry_order))
+              {
+               PrintFormat("Re-entry skipped: original order details unavailable for position %I64d.",
+                           position_id);
+               return false;
+              }
+            direction = (deal_type == DEAL_TYPE_BUY ? 1 : -1);
+            first_entry_price = HistoryDealGetDouble(ticket, DEAL_PRICE);
+            first_entry_sl = HistoryOrderGetDouble(entry_order, ORDER_SL);
+            first_entry_tp = HistoryOrderGetDouble(entry_order, ORDER_TP);
+            found_entry = true;
+           }
+         else if((deal_type == DEAL_TYPE_BUY ? 1 : -1) != direction)
+           {
+            PrintFormat("Re-entry skipped: position %I64d has mixed entry directions.",
+                        position_id);
+            return false;
+           }
+         opened_volume += volume;
+        }
+
+      if(entry == DEAL_ENTRY_OUT || entry == DEAL_ENTRY_OUT_BY)
+        {
+         double volume = HistoryDealGetDouble(ticket, DEAL_VOLUME);
+         exited_volume += volume;
+         if(ticket == close_deal)
+            close_volume = volume;
+        }
+
+      if(ticket == close_deal)
+        {
+         found_close = true;
+         break;
+        }
+     }
+
+   if(!found_entry || !found_close || close_volume <= 0.0)
+     {
+      PrintFormat("Re-entry skipped: incomplete deal history for position %I64d.",
+                  position_id);
+      return false;
+     }
+
+   double volume_step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   double volume_tolerance = MathMax(volume_step * 0.5, 1e-8);
+   double remaining_volume = opened_volume - exited_volume;
+   if(remaining_volume > volume_tolerance)
+      return true;
+   if(remaining_volume < -volume_tolerance)
+     {
+      PrintFormat("Re-entry skipped: inconsistent close volume for position %I64d.",
+                  position_id);
+      return false;
+     }
+
+   request.position_id = position_id;
+   request.direction = direction;
+   request.volume = opened_volume - (exited_volume - close_volume);
+   request.stop_distance = (direction == 1
+                            ? first_entry_price - first_entry_sl
+                            : first_entry_sl - first_entry_price);
+   request.target_distance = (direction == 1
+                              ? first_entry_tp - first_entry_price
+                              : first_entry_price - first_entry_tp);
+   if(request.volume <= 0.0 || request.stop_distance <= 0.0 ||
+      request.target_distance <= 0.0)
+     {
+      PrintFormat("Re-entry skipped: invalid original volume or SL/TP for position %I64d.",
+                  position_id);
+      return false;
+     }
+
+   fully_closed = true;
+   return true;
+  }
+
+bool ExecuteReentry(const ReentryRequest &request)
+  {
+   if(!CanSubmitOrders())
+     {
+      PrintFormat("Re-entry skipped for position %I64d: order submission is disabled.",
+                  request.position_id);
+      return false;
+     }
+   if(DailyRiskBlocked())
+     {
+      PrintFormat("Re-entry skipped for position %I64d: daily trade or loss limit reached.",
+                  request.position_id);
+      return false;
+     }
+   if(CountManagedPositions() >= InpMaxOpenPositions || HasPendingLimitOrder())
+     {
+      PrintFormat("Re-entry skipped for position %I64d: exposure limit or pending order.",
+                  request.position_id);
+      return false;
+     }
+
+   datetime now = TimeCurrent();
+   if(!IsTradingSessionAllowed(now) || IsRolloverBlocked(now))
+     {
+      PrintFormat("Re-entry skipped for position %I64d: session or rollover restriction.",
+                  request.position_id);
+      return false;
+     }
+
+   double point = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
+   double spread_pts = (double)SymbolInfoInteger(_Symbol, SYMBOL_SPREAD);
+   if(point <= 0.0 || g_follower.atr <= 0.0 ||
+      (InpMaxSpreadATR > 0.0 &&
+       spread_pts * point > InpMaxSpreadATR * g_follower.atr))
+     {
+      PrintFormat("Re-entry skipped for position %I64d: spread/ATR data outside limits.",
+                  request.position_id);
+      return false;
+     }
+
+   double entry = (request.direction == 1 ? SymbolInfoDouble(_Symbol, SYMBOL_ASK)
+                                           : SymbolInfoDouble(_Symbol, SYMBOL_BID));
+   if(entry <= 0.0)
+     {
+      PrintFormat("Re-entry skipped for position %I64d: invalid market quote.", request.position_id);
+      return false;
+     }
+   double stop = NormalizeSymbolPrice(_Symbol, entry - request.direction * request.stop_distance);
+   double target = NormalizeSymbolPrice(_Symbol, entry + request.direction * request.target_distance);
+   if(!PassesBrokerStopDistance(request.direction, entry, stop, target))
+     {
+      PrintFormat("Re-entry skipped for position %I64d: replacement SL/TP violates broker stop distance.",
+                  request.position_id);
+      return false;
+     }
+
+   double min_volume = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double max_volume = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   double step_volume = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   if(step_volume <= 0.0 || request.volume < min_volume ||
+      request.volume > max_volume ||
+      MathAbs(request.volume / step_volume -
+              MathRound(request.volume / step_volume)) > 1e-6)
+     {
+      PrintFormat("Re-entry skipped for position %I64d: original volume is invalid for this symbol.",
+                  request.position_id);
+      return false;
+     }
+
+   ENUM_ORDER_TYPE order_type = (request.direction == 1 ? ORDER_TYPE_BUY : ORDER_TYPE_SELL);
+   double projected_loss = 0.0;
+   double max_risk = AccountInfoDouble(ACCOUNT_EQUITY) * InpRiskPercent / 100.0;
+   if(max_risk <= 0.0 ||
+      !OrderCalcProfit(order_type, _Symbol, request.volume, entry, stop, projected_loss) ||
+      projected_loss >= 0.0 ||
+      MathAbs(projected_loss) > max_risk)
+     {
+      PrintFormat("Re-entry skipped for position %I64d: same-size order exceeds the current risk limit.",
+                  request.position_id);
+      return false;
+     }
+
+   string comment = StringFormat("IM_RE_%s", (request.direction == 1 ? "B" : "S"));
+   bool sent = (request.direction == 1
+                ? g_trade.Buy(request.volume, _Symbol, 0.0, stop, target, comment)
+                : g_trade.Sell(request.volume, _Symbol, 0.0, stop, target, comment));
+   if(!sent || !TradeAccepted())
+     {
+      PrintFormat("Re-entry order rejected for position %I64d: %u %s",
+                  request.position_id, g_trade.ResultRetcode(),
+                  g_trade.ResultRetcodeDescription());
+      return false;
+     }
+
+   g_total_trades_opened++;
+   PrintFormat("Re-entry opened for position %I64d: %s %.2f lots | SL distance=%.5f | TP distance=%.5f",
+               request.position_id, (request.direction == 1 ? "BUY" : "SELL"),
+               request.volume, request.stop_distance, request.target_distance);
+   return true;
+  }
+
+void ProcessPendingReentries()
+  {
+   for(int i = ArraySize(g_pending_close_deals) - 1; i >= 0; i--)
+     {
+      ulong close_deal = g_pending_close_deals[i];
+      ReentryRequest request;
+      bool fully_closed = false;
+      if(BuildReentryRequest(close_deal, request, fully_closed) && fully_closed)
+         ExecuteReentry(request);
+
+      int size = ArraySize(g_pending_close_deals);
+      for(int j = i; j < size - 1; j++)
+         g_pending_close_deals[j] = g_pending_close_deals[j + 1];
+      ArrayResize(g_pending_close_deals, size - 1);
+     }
+  }
+
 void ManageOpenPositions(const datetime current_time)
   {
    double point = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
@@ -1844,6 +2112,22 @@ void OnTimer()
       SeedSymbolHistory(g_follower);
   }
 
+void OnTradeTransaction(const MqlTradeTransaction &trans,
+                        const MqlTradeRequest &request,
+                        const MqlTradeResult &result)
+  {
+   if(!InpReopenAfterClose || trans.type != TRADE_TRANSACTION_DEAL_ADD ||
+      trans.deal == 0 || !HistoryDealSelect(trans.deal))
+      return;
+
+   long entry = HistoryDealGetInteger(trans.deal, DEAL_ENTRY);
+   if((entry != DEAL_ENTRY_OUT && entry != DEAL_ENTRY_OUT_BY) ||
+      HistoryDealGetString(trans.deal, DEAL_SYMBOL) != _Symbol)
+      return;
+
+   QueueClosedDeal(trans.deal);
+  }
+
 void OnTick()
   {
    datetime now_t = TimeCurrent();
@@ -1853,6 +2137,8 @@ void OnTick()
       SeedSymbolHistory(g_leader);
    if(!g_follower.ready)
       SeedSymbolHistory(g_follower);
+   if(g_follower.ready)
+      ProcessPendingReentries();
    if(!g_leader.ready || !g_follower.ready)
       return;
 
